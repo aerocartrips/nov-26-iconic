@@ -62,13 +62,23 @@ export function adminLogin(req, res) {
   return res.json({ ok: true, email });
 }
 
+// Lean projection for the admin table: every order is returned so the client
+// can sort and search across all of them; heavy fields (items, addresses)
+// are only loaded on the detail page.
+const ORDER_LIST_FIELDS = [
+  'id', 'order_number', 'razorpay_order_id', 'created', 'customer_name',
+  'customer_email', 'customer_phone', 'shipping_city', 'total_quantity',
+  'status', 'flag', 'amount_in_paise',
+].join(',');
+
 export async function listOrders(req, res, next) {
   try {
-    const { page, perPage } = pageQuery(req);
-    const result = await pocketbaseClient.collection('orders').getList(page, perPage, {
+    const items = await pocketbaseClient.collection('orders').getFullList({
       sort: '-created',
+      fields: ORDER_LIST_FIELDS,
+      batch: 500,
     });
-    return res.json(result);
+    return res.json({ items, totalItems: items.length });
   } catch (err) {
     return next(err);
   }
