@@ -1,6 +1,21 @@
 export const formatINR = (paise) =>
   `\u20b9${((paise || 0) / 100).toFixed(2)}`;
 
+/** Whole rupees with Indian digit grouping, e.g. \u20b94,82,500 (dashboard totals). */
+export const formatINRWhole = (paise) =>
+  `\u20b9${Math.round((paise || 0) / 100).toLocaleString('en-IN')}`;
+
+/** Statuses that mean the money was received (later fulfilment states included). */
+export const PAID_STATUSES = new Set(['paid', 'processing', 'shipped', 'delivered']);
+
+export const isPaidOrder = (order) => PAID_STATUSES.has(order?.status);
+
+/** Epoch ms of `created`; PocketBase's "YYYY-MM-DD hh:mm:ss.sssZ" needs the T for Safari. */
+export const orderTime = (order) => {
+  const t = Date.parse(String(order?.created || '').replace(' ', 'T'));
+  return Number.isNaN(t) ? 0 : t;
+};
+
 export const ORDER_STATUS_STYLES = {
   pending: 'bg-amber-100 text-amber-800',
   paid: 'bg-green-100 text-green-800',
