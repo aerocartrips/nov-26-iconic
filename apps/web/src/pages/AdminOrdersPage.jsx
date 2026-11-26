@@ -6,6 +6,7 @@ import { useAdminAuth } from '@/contexts/AdminAuthContext';
 import { adminApiJson, AdminUnauthorizedError } from '@/lib/adminAuth';
 import AdminGate from '@/components/AdminGate';
 import OrderListCard from '@/components/OrderListCard';
+import { orderFlag } from '@/lib/orders';
 import { toast } from 'sonner';
 
 const PAGE_SIZE = 50;
@@ -17,6 +18,7 @@ const AdminOrdersPage = () => {
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [savingIds, setSavingIds] = useState(() => new Set());
   const loadSeq = useRef(0);
 
   const onUnauthorized = useCallback(() => {
@@ -56,6 +58,42 @@ const AdminOrdersPage = () => {
   useEffect(() => {
     load(1);
   }, [load]);
+
+  // Optimistic update; the row's select is disabled until the save settles,
+  // so requests for one order can never reach the server out of order.
+  const handleFlagChange = useCallback(async (order, flag) => {
+    const previous = orderFlag(order);
+    if (flag === previous) return;
+    const setRow = (patch) =>
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, ...patch } : o)));
+    const markSaving = (saving) =>
+      setSavingIds((prev) => {
+        const next = new Set(prev);
+        if (saving) next.add(order.id); else next.delete(order.id);
+        return next;
+      });
+
+    setRow({ flag });
+    markSaving(true);
+    try {
+      await adminApiJson(
+        session,
+        `/admin/orders/${order.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ flag }),
+        },
+        onUnauthorized,
+      );
+    } catch (err) {
+      if (err instanceof AdminUnauthorizedError) return;
+      setRow({ flag: previous });
+      toast.error(err?.message || 'Could not update flag.');
+    } finally {
+      markSaving(false);
+    }
+  }, [session, onUnauthorized]);
 
   const handleLogout = () => {
     logout();
@@ -112,6 +150,8 @@ const AdminOrdersPage = () => {
                     order={o}
                     detailPath={`/admin/orders/${o.id}`}
                     showCustomer
+                    onFlagChange={handleFlagChange}
+                    flagSaving={savingIds.has(o.id)}
                   />
                 ))}
               </div>

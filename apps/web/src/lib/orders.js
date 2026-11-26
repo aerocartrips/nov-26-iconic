@@ -11,6 +11,18 @@ export const ORDER_STATUS_STYLES = {
   failed: 'bg-red-100 text-red-800',
 };
 
+/** Admin-only tracking flag; empty on the record means "new". */
+export const ORDER_FLAGS = [
+  { value: 'new', label: 'New' },
+  { value: 'pending', label: 'Pending' },
+  { value: 'successful', label: 'Successful' },
+  { value: 'delivered', label: 'Delivered' },
+  { value: 'complete', label: 'Complete' },
+  { value: 'canceled', label: 'Canceled' },
+];
+
+export const orderFlag = (order) => order?.flag || 'new';
+
 export const formatOrderDate = (iso) => {
   if (!iso) return '';
   try {

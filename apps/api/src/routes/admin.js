@@ -3,6 +3,9 @@ import pocketbaseClient from '../utils/pocketbaseClient.js';
 import { credentialsMatchAdmin } from '../middleware/admin-auth.js';
 
 const STATUSES = new Set(['pending', 'approved', 'rejected']);
+const ORDER_FLAGS = new Set([
+  'new', 'pending', 'successful', 'delivered', 'complete', 'canceled',
+]);
 const PATCH_KEYS = new Set([
   'status', 'review_text', 'featured', 'verified_purchase', 'admin_notes',
 ]);
@@ -81,6 +84,21 @@ export async function getOrder(req, res, next) {
   }
 }
 
+/** Only the admin tracking `flag` is writable; payment `status` is never touched. */
+export async function patchOrder(req, res, next) {
+  const flag = String(req.body?.flag ?? '');
+  if (!ORDER_FLAGS.has(flag)) {
+    return res.status(400).json({ error: 'Invalid flag.' });
+  }
+  try {
+    const updated = await pocketbaseClient.collection('orders').update(req.params.id, { flag });
+    return res.json(updated);
+  } catch (err) {
+    if (notFound(err, res, 'Order')) return undefined;
+    return next(err);
+  }
+}
+
 export async function listReviews(req, res, next) {
   try {
     const status = String(req.query.status || 'pending');
@@ -89,7 +107,7 @@ export async function listReviews(req, res, next) {
     }
     const { page, perPage } = pageQuery(req);
     const result = await pocketbaseClient.collection('reviews').getList(page, perPage, {
-      filter: `status = "${status}"`,
+      filter: pocketbaseClient.filter('status = {:status}', { status }),
       sort: '-created',
     });
     return res.json({
@@ -140,9 +158,8 @@ export async function verifyReviewPurchase(req, res, next) {
     }
     let order;
     try {
-      const escaped = orderNumber.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       order = await pocketbaseClient.collection('orders').getFirstListItem(
-        `order_number = "${escaped}"`,
+        pocketbaseClient.filter('order_number = {:orderNumber}', { orderNumber }),
       );
     } catch {
       return res.status(404).json({ error: 'No matching order found.' });

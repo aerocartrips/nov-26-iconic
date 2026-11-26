@@ -7,6 +7,7 @@ import {
   adminLogin,
   listOrders,
   getOrder,
+  patchOrder,
   listReviews,
   patchReview,
   deleteReview,
@@ -62,6 +63,7 @@ export default () => {
   router.post('/admin/login', adminLoginLimit, adminLogin);
   router.get('/admin/orders', requireAdminCredentials, listOrders);
   router.get('/admin/orders/:id', requireAdminCredentials, getOrder);
+  router.patch('/admin/orders/:id', requireAdminCredentials, patchOrder);
   router.get('/admin/reviews', requireAdminCredentials, listReviews);
   router.patch('/admin/reviews/:id', requireAdminCredentials, patchReview);
   router.delete('/admin/reviews/:id', requireAdminCredentials, deleteReview);
