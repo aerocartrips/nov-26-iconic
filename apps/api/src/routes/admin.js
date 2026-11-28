@@ -97,6 +97,25 @@ export async function listOrders(req, res, next) {
   }
 }
 
+const QUOTE_LIST_FIELDS = [
+  'id', 'created', 'full_name', 'company', 'email', 'phone', 'city',
+  'category', 'product_name', 'quantity', 'message',
+].join(',');
+
+/** Every quote request, newest first (collection is superuser-read only). */
+export async function listQuotes(req, res, next) {
+  try {
+    const items = await pocketbaseClient.collection('quote_requests').getFullList({
+      sort: '-created',
+      fields: QUOTE_LIST_FIELDS,
+      batch: 500,
+    });
+    return res.json({ items, totalItems: items.length });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 export async function getOrder(req, res, next) {
   try {
     const record = await pocketbaseClient.collection('orders').getOne(req.params.id);

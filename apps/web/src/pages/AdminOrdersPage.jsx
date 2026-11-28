@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Helmet } from 'react-helmet';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Loader2, Package, LogOut, Star, Search, X, Pencil, Check,
   ArrowUpDown, ArrowUp, ArrowDown, ArrowRight, AlertTriangle, TrendingUp, TrendingDown,
+  FileText, Mail, Phone, ChevronDown,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -388,53 +389,393 @@ const Dashboard = ({ stats, prevStats, period, onPeriod, filter, onFilter }) => 
   );
 };
 
-const AdminOrdersPage = () => {
-  const { session, logout } = useAdminAuth();
-  const navigate = useNavigate();
-  const [orders, setOrders] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState('');
-  const [savingIds, setSavingIds] = useState(() => new Set());
-  const [query, setQuery] = useState('');
-  const [sort, setSort] = useState({ key: 'created', dir: 'desc' });
-  const [period, setPeriod] = useState('all');
-  // Reference "now" for period windows; refreshed on period click and on
-  // reload so a tab left open overnight / across a month never goes stale.
-  const [periodNow, setPeriodNow] = useState(Date.now);
-  const [filter, setFilter] = useState(null); // ATTENTION | flag value | null
+const SearchBox = ({ value, onChange, placeholder, label }) => (
+  <div className="relative w-full sm:max-w-sm">
+    <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+    <input
+      type="search"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      aria-label={label}
+      className="w-full rounded-full border border-border bg-[hsl(var(--background))] py-2.5 pl-10 pr-10 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-gold transition-colors [&::-webkit-search-cancel-button]:hidden"
+    />
+    {value && (
+      <button
+        type="button"
+        onClick={() => onChange('')}
+        aria-label="Clear search"
+        className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1 text-muted-foreground hover:text-primary transition-colors"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    )}
+  </div>
+);
+
+const Pager = ({ page, pageCount, onPage }) => (pageCount > 1 ? (
+  <div className="flex items-center justify-center gap-4 mt-6">
+    <button type="button" disabled={page <= 1} onClick={() => onPage(page - 1)} className={pagerBtn}>
+      Previous
+    </button>
+    <span className="text-sm text-muted-foreground">Page {page} of {pageCount}</span>
+    <button type="button" disabled={page >= pageCount} onClick={() => onPage(page + 1)} className={pagerBtn}>
+      Next
+    </button>
+  </div>
+) : null);
+
+/** Sort + search + paginate a list in memory (resets to page 1 on any change). */
+function useTableView(items, columns, toText, initialSort) {
+  const [query, setQueryState] = useState('');
+  const [sort, setSort] = useState(initialSort);
   const [page, setPage] = useState(1);
-  const loadSeq = useRef(0);
+  const indexed = useMemo(() => items.map((item) => ({ item, text: toText(item) })), [items, toText]);
+
+  const visible = useMemo(() => {
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const col = columns.find((c) => c.key === sort.key);
+    const sign = sort.dir === 'asc' ? 1 : -1;
+    return indexed
+      .filter(({ text }) => terms.every((t) => text.includes(t)))
+      .map(({ item }) => item)
+      .sort((a, b) => sign * compare(col.get(a), col.get(b)));
+  }, [indexed, query, sort, columns]);
+
+  const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount);
+  return {
+    query,
+    setQuery: (value) => { setQueryState(value); setPage(1); },
+    sort,
+    onSort: (key) => {
+      setSort((prev) => (prev.key === key
+        ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+        : { key, dir: columns.find((c) => c.key === key).dir }));
+      setPage(1);
+    },
+    visible,
+    rows: visible.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+    page: currentPage,
+    pageCount,
+    setPage,
+  };
+}
+
+const QUOTE_COLUMNS = [
+  { key: 'created', label: 'Date', get: (q) => q.created || '', dir: 'desc' },
+  { key: 'name', label: 'Name', get: (q) => q.full_name || '', dir: 'asc' },
+  { key: 'contact', label: 'Contact', get: (q) => q.email || q.phone || '', dir: 'asc' },
+  { key: 'city', label: 'City', get: (q) => q.city || '', dir: 'asc' },
+  { key: 'product', label: 'Product', get: (q) => q.product_name || q.category || '', dir: 'asc' },
+  { key: 'quantity', label: 'Quantity', get: (q) => q.quantity || '', dir: 'desc' },
+  { key: 'message', label: 'Message', get: (q) => q.message || '', dir: 'asc' },
+];
+
+const quoteText = (q) => [
+  formatOrderDate(q.created), q.full_name, q.company, q.email, q.phone, q.city,
+  q.category, q.product_name, q.quantity, q.message,
+].filter(Boolean).join(' ').toLowerCase();
+
+const isRecentQuote = (q, now) => now - orderTime(q) < 7 * DAY_MS;
+
+/** Label/value pair in the expanded quote row; hidden when empty. */
+const Detail = ({ label, children }) => (children ? (
+  <div>
+    <p className="text-[10px] uppercase tracking-[0.2em] text-gold">{label}</p>
+    <p className="mt-1 text-sm text-foreground/90 break-words">{children}</p>
+  </div>
+) : null);
+
+const QuotesPanel = ({ list }) => {
+  const { items: quotes, loading, error, reload, loadedAt } = list;
+  const view = useTableView(quotes, QUOTE_COLUMNS, quoteText, { key: 'created', dir: 'desc' });
+  const [openId, setOpenId] = useState(null);
+
+  if (loading) {
+    return (
+      <div className="flex justify-center py-12">
+        <Loader2 className="h-7 w-7 animate-spin text-primary" />
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-destructive text-sm mb-4">{error}</p>
+        <button type="button" onClick={reload} className={pagerBtn}>Try again</button>
+      </div>
+    );
+  }
+  if (quotes.length === 0) {
+    return (
+      <div className="text-center py-12">
+        <FileText className="h-10 w-10 text-muted-foreground mx-auto mb-4" strokeWidth={1.25} />
+        <p className="font-display text-xl text-primary">No quote requests yet</p>
+      </div>
+    );
+  }
+
+  const recent = quotes.filter((q) => isRecentQuote(q, loadedAt)).length;
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+        <SearchBox
+          value={view.query}
+          onChange={view.setQuery}
+          placeholder="Search name, company, email, phone, city, product…"
+          label="Search quote requests"
+        />
+        <p className="text-xs text-muted-foreground">
+          {view.visible.length === quotes.length
+            ? `${formatCount(quotes.length)} requests`
+            : `${formatCount(view.visible.length)} of ${formatCount(quotes.length)} requests`}
+          {recent > 0 && <span className="text-sky-700"> · {formatCount(recent)} in the last 7 days</span>}
+        </p>
+      </div>
+
+      <div className="rounded-xl border border-border">
+        <Table className="min-w-[1040px]">
+          <TableHeader>
+            <TableRow className="border-border hover:bg-transparent">
+              {QUOTE_COLUMNS.map((col) => (
+                <SortHeader key={col.key} col={col} sort={view.sort} onSort={view.onSort} />
+              ))}
+              <TableHead className="w-10" aria-label="Expand" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {view.rows.length === 0 ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={QUOTE_COLUMNS.length + 1} className="py-12 text-center text-sm text-muted-foreground">
+                  No requests match “{view.query.trim()}”.{' '}
+                  <button type="button" onClick={() => view.setQuery('')} className="underline hover:text-primary">
+                    Clear search
+                  </button>
+                </TableCell>
+              </TableRow>
+            ) : view.rows.map((q) => {
+              const open = openId === q.id;
+              const toggle = () => setOpenId(open ? null : q.id);
+              return (
+                <React.Fragment key={q.id}>
+                  <TableRow
+                    onClick={(e) => {
+                      if (e.target.closest('a, button') || window.getSelection()?.toString()) return;
+                      toggle();
+                    }}
+                    className={cn(
+                      'cursor-pointer border-border hover:bg-[hsl(var(--background))]',
+                      open && 'border-b-0 bg-[hsl(var(--background))]',
+                    )}
+                  >
+                    <TableCell className="px-3 py-3.5 whitespace-nowrap text-muted-foreground">
+                      <span className="inline-flex items-center gap-2">
+                        {isRecentQuote(q, loadedAt) && (
+                          <Dot className="bg-sky-500" />
+                        )}
+                        {formatOrderDate(q.created)}
+                      </span>
+                    </TableCell>
+                    <TableCell className="px-3 py-3.5">
+                      <div className="max-w-[14rem]">
+                        <p className="truncate font-medium text-primary">{q.full_name || '—'}</p>
+                        {q.company && <p className="truncate text-xs text-muted-foreground">{q.company}</p>}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 py-3.5">
+                      <div className="max-w-[16rem]">
+                        {q.email && (
+                          <a href={`mailto:${q.email}`} className="block truncate text-foreground/90 hover:text-gold transition-colors">
+                            {q.email}
+                          </a>
+                        )}
+                        {q.phone && (
+                          <a href={`tel:${q.phone}`} className="block truncate text-xs text-muted-foreground hover:text-gold transition-colors">
+                            {q.phone}
+                          </a>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 py-3.5 whitespace-nowrap text-muted-foreground">{q.city || '—'}</TableCell>
+                    <TableCell className="px-3 py-3.5">
+                      <div className="max-w-[14rem]">
+                        <p className="truncate text-foreground/90">{q.product_name || '—'}</p>
+                        {q.category && <p className="truncate text-xs text-muted-foreground">{q.category}</p>}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 py-3.5 whitespace-nowrap text-muted-foreground">{q.quantity || '—'}</TableCell>
+                    <TableCell className="px-3 py-3.5">
+                      <p className="max-w-[18rem] truncate text-muted-foreground">{q.message || '—'}</p>
+                    </TableCell>
+                    <TableCell className="px-2 py-3.5">
+                      <button
+                        type="button"
+                        onClick={toggle}
+                        aria-expanded={open}
+                        aria-label={open ? 'Hide details' : 'Show details'}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:text-gold transition-colors"
+                      >
+                        <ChevronDown className={cn('h-4 w-4 transition-transform', open && 'rotate-180')} />
+                      </button>
+                    </TableCell>
+                  </TableRow>
+                  {open && (
+                    <TableRow className="border-border bg-[hsl(var(--background))] hover:bg-[hsl(var(--background))]">
+                      <TableCell colSpan={QUOTE_COLUMNS.length + 1} className="px-6 pb-6 pt-1">
+                        <div className="grid gap-5 rounded-xl border border-border bg-white p-5 md:grid-cols-[2fr_1fr]">
+                          <div>
+                            <p className="text-[10px] uppercase tracking-[0.2em] text-gold">Message</p>
+                            <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/90">
+                              {q.message || 'No message provided.'}
+                            </p>
+                          </div>
+                          <div className="grid content-start gap-4 sm:grid-cols-2 md:grid-cols-1">
+                            <Detail label="Received">{formatOrderDate(q.created)}</Detail>
+                            <Detail label="Company">{q.company}</Detail>
+                            <Detail label="Category">{q.category}</Detail>
+                            <Detail label="Quantity">{q.quantity}</Detail>
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              {q.email && (
+                                <a
+                                  href={`mailto:${q.email}?subject=${encodeURIComponent('Your quote request — Iconic Handicraft')}`}
+                                  className="inline-flex items-center gap-1.5 rounded-full bg-primary px-4 py-2 text-xs text-primary-foreground hover:bg-[hsl(133_23%_33%)] transition-colors"
+                                >
+                                  <Mail className="h-3.5 w-3.5" /> Reply by email
+                                </a>
+                              )}
+                              {q.phone && (
+                                <a
+                                  href={`tel:${q.phone}`}
+                                  className="inline-flex items-center gap-1.5 rounded-full border border-border px-4 py-2 text-xs hover:border-gold transition-colors"
+                                >
+                                  <Phone className="h-3.5 w-3.5" /> Call
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Pager page={view.page} pageCount={view.pageCount} onPage={view.setPage} />
+    </>
+  );
+};
+
+const ADMIN_TABS = [
+  { key: 'orders', label: 'Orders', icon: Package },
+  { key: 'quotes', label: 'Quote requests', icon: FileText },
+];
+
+const AdminTabs = ({ value, onChange, counts }) => (
+  <div role="tablist" aria-label="Admin sections" className="mb-8 inline-flex rounded-full border border-border bg-white p-1">
+    {ADMIN_TABS.map(({ key, label, icon: Icon }) => {
+      const active = value === key;
+      return (
+        <button
+          key={key}
+          type="button"
+          role="tab"
+          aria-selected={active}
+          onClick={() => onChange(key)}
+          className={cn(
+            'inline-flex items-center gap-2 rounded-full px-5 py-2 text-sm transition-colors',
+            active ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-primary',
+          )}
+        >
+          <Icon className="h-4 w-4" />
+          {label}
+          {counts[key] != null && (
+            <span
+              className={cn(
+                'rounded-full px-2 py-0.5 text-[11px] tabular-nums',
+                active ? 'bg-white/20' : 'bg-[hsl(var(--background))]',
+              )}
+            >
+              {formatCount(counts[key])}
+            </span>
+          )}
+        </button>
+      );
+    })}
+  </div>
+);
+
+/**
+ * Loads an admin list endpoint ({ items }) once per session. Stale responses
+ * (a newer reload already started) are ignored; `loadedAt` is the time of the
+ * last successful load.
+ */
+function useAdminList(path, errorLabel) {
+  const { session, logout } = useAdminAuth();
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [loadedAt, setLoadedAt] = useState(Date.now);
+  const seqRef = useRef(0);
 
   const onUnauthorized = useCallback(() => {
     logout();
     window.location.assign('/admin/login');
   }, [logout]);
 
-  const load = useCallback(async () => {
+  const reload = useCallback(async () => {
     if (!session) return;
-    const seq = ++loadSeq.current;
+    const seq = ++seqRef.current;
     setLoading(true);
-    setLoadError('');
+    setError('');
     try {
-      const data = await adminApiJson(session, '/admin/orders', {}, onUnauthorized);
-      if (seq === loadSeq.current) {
-        setOrders(data.items || []);
-        setPeriodNow(Date.now());
-      }
+      const data = await adminApiJson(session, path, {}, onUnauthorized);
+      if (seq !== seqRef.current) return;
+      setItems(data.items || []);
+      setLoadedAt(Date.now());
     } catch (err) {
-      if (seq !== loadSeq.current || err instanceof AdminUnauthorizedError) return;
-      const msg = err?.message || 'Could not load orders.';
-      setLoadError(msg);
+      if (seq !== seqRef.current || err instanceof AdminUnauthorizedError) return;
+      const msg = err?.message || `Could not load ${errorLabel}.`;
+      setError(msg);
       toast.error(msg);
-      setOrders([]);
+      setItems([]);
     } finally {
-      if (seq === loadSeq.current) setLoading(false);
+      if (seq === seqRef.current) setLoading(false);
     }
-  }, [session, onUnauthorized]);
+  }, [path, errorLabel, session, onUnauthorized]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    reload();
+  }, [reload]);
+
+  return { items, setItems, loading, error, reload, loadedAt, session, onUnauthorized };
+}
+
+const AdminOrdersPage = () => {
+  const { logout } = useAdminAuth();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = searchParams.get('tab') === 'quotes' ? 'quotes' : 'orders';
+  const {
+    items: orders, setItems: setOrders, loading, error: loadError, reload: load,
+    loadedAt: ordersLoadedAt, session, onUnauthorized,
+  } = useAdminList('/admin/orders', 'orders');
+  const quotesList = useAdminList('/admin/quotes', 'quote requests');
+  const [savingIds, setSavingIds] = useState(() => new Set());
+  const [query, setQuery] = useState('');
+  const [sort, setSort] = useState({ key: 'created', dir: 'desc' });
+  const [period, setPeriod] = useState('all');
+  // Reference "now" for period windows: the later of the last reload and the
+  // last period click, so a tab left open overnight / across a month never goes stale.
+  const [periodClickedAt, setPeriodClickedAt] = useState(0);
+  const periodNow = Math.max(ordersLoadedAt, periodClickedAt);
+  const [filter, setFilter] = useState(null); // ATTENTION | flag value | null
+  const [page, setPage] = useState(1);
 
   // Optimistic update; the row's edit button is disabled until the save
   // settles, so requests for one order can never reach the server out of order.
@@ -530,7 +871,7 @@ const AdminOrdersPage = () => {
 
   const handlePeriod = (key) => {
     setPeriod(key);
-    setPeriodNow(Date.now());
+    setPeriodClickedAt(Date.now());
     setPage(1);
   };
 
@@ -591,27 +932,12 @@ const AdminOrdersPage = () => {
     content = (
       <>
         <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
-          <div className="relative w-full sm:max-w-sm">
-            <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => handleSearch(e.target.value)}
-              placeholder="Search order, product, customer, phone, city, status, flag…"
-              aria-label="Search orders"
-              className="w-full rounded-full border border-border bg-[hsl(var(--background))] py-2.5 pl-10 pr-10 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-gold transition-colors [&::-webkit-search-cancel-button]:hidden"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => handleSearch('')}
-                aria-label="Clear search"
-                className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1 text-muted-foreground hover:text-primary transition-colors"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+          <SearchBox
+            value={query}
+            onChange={handleSearch}
+            placeholder="Search order, product, customer, phone, city, status, flag…"
+            label="Search orders"
+          />
           <div className="flex flex-wrap items-center gap-3">
             {filter && (
               <button
@@ -713,37 +1039,19 @@ const AdminOrdersPage = () => {
           </Table>
         </div>
 
-        {pageCount > 1 && (
-          <div className="flex items-center justify-center gap-4 mt-6">
-            <button
-              type="button"
-              disabled={currentPage <= 1}
-              onClick={() => setPage(currentPage - 1)}
-              className={pagerBtn}
-            >
-              Previous
-            </button>
-            <span className="text-sm text-muted-foreground">
-              Page {currentPage} of {pageCount}
-            </span>
-            <button
-              type="button"
-              disabled={currentPage >= pageCount}
-              onClick={() => setPage(currentPage + 1)}
-              className={pagerBtn}
-            >
-              Next
-            </button>
-          </div>
-        )}
+        <Pager page={currentPage} pageCount={pageCount} onPage={setPage} />
       </>
     );
   }
 
+  const isQuotes = tab === 'quotes';
+  const title = isQuotes ? 'Quote Requests' : 'All Orders';
+  const setTab = (key) => setSearchParams(key === 'quotes' ? { tab: 'quotes' } : {}, { replace: true });
+
   return (
     <AdminGate>
       <Helmet>
-        <title>Orders — Admin</title>
+        <title>{`${title} — Admin`}</title>
         <meta name="robots" content="noindex" />
       </Helmet>
       <section className="pt-32 md:pt-40 pb-20 bg-[hsl(var(--background))]">
@@ -751,7 +1059,7 @@ const AdminOrdersPage = () => {
           <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
             <div>
               <span className="text-gold tracking-[0.35em] uppercase text-xs block">Administration</span>
-              <h1 className="font-display text-primary text-4xl md:text-5xl mt-4">All Orders</h1>
+              <h1 className="font-display text-primary text-4xl md:text-5xl mt-4">{title}</h1>
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <Link
@@ -770,7 +1078,16 @@ const AdminOrdersPage = () => {
             </div>
           </div>
 
-          {!loading && !loadError && orders.length > 0 && (
+          <AdminTabs
+            value={tab}
+            onChange={setTab}
+            counts={{
+              orders: loading ? null : orders.length,
+              quotes: quotesList.loading ? null : quotesList.items.length,
+            }}
+          />
+
+          {!isQuotes && !loading && !loadError && orders.length > 0 && (
             <Dashboard
               stats={stats}
               prevStats={prevStats}
@@ -782,7 +1099,7 @@ const AdminOrdersPage = () => {
           )}
 
           <div className="bg-white border border-border rounded-2xl p-6 md:p-8">
-            {content}
+            {isQuotes ? <QuotesPanel list={quotesList} /> : content}
           </div>
         </div>
       </section>
