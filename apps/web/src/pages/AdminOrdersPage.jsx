@@ -64,7 +64,10 @@ const periodRange = (key, now = Date.now()) => {
 
 /** Dashboard figures for a list of indexed rows; revenue counts paid orders only. */
 const summarize = (rows) => {
-  const s = { count: rows.length, paid: 0, pending: 0, failed: 0, revenue: 0, pieces: 0, attention: 0, flags: {} };
+  const s = {
+    count: rows.length, paid: 0, pending: 0, failed: 0,
+    revenue: 0, pendingAmount: 0, pieces: 0, attention: 0, flags: {},
+  };
   for (const { order: o } of rows) {
     const flag = orderFlag(o);
     s.flags[flag] = (s.flags[flag] || 0) + 1;
@@ -75,6 +78,7 @@ const summarize = (rows) => {
       if (flag === 'new') s.attention += 1;
     } else if (o.status === 'pending') {
       s.pending += 1;
+      s.pendingAmount += Number(o.amount_in_paise) || 0;
     } else {
       s.failed += 1; // failed / cancelled
     }
@@ -87,6 +91,7 @@ const formatCount = (n) => n.toLocaleString('en-IN');
 /** Sortable columns; `get` returns the comparable value (number or string). */
 const COLUMNS = [
   { key: 'order', label: 'Order', get: (o) => orderDisplayId(o), dir: 'asc' },
+  { key: 'product', label: 'Product', get: (o) => o.products?.[0] || '', dir: 'asc' },
   { key: 'created', label: 'Date', get: (o) => o.created || '', dir: 'desc' },
   { key: 'customer', label: 'Customer', get: (o) => o.customer_name || o.customer_email || '', dir: 'asc' },
   { key: 'phone', label: 'Phone', get: (o) => o.customer_phone || '', dir: 'asc' },
@@ -108,6 +113,7 @@ const compare = (a, b) => (
 const searchText = (o) => [
   orderDisplayId(o),
   o.razorpay_order_id,
+  ...(o.products || []),
   formatOrderDate(o.created),
   o.customer_name,
   o.customer_email,
@@ -127,6 +133,20 @@ const Pill = ({ label, pill, dot }) => (
     {label}
   </span>
 );
+
+/** First product name, "+N more" for multi-product orders; full list on hover. */
+const ProductCell = ({ products = [] }) => {
+  if (products.length === 0) return <span className="text-muted-foreground">—</span>;
+  const [first, ...rest] = products;
+  return (
+    <div className="max-w-[14rem]" title={products.join('\n')}>
+      <p className="truncate text-foreground/90">{first}</p>
+      {rest.length > 0 && (
+        <p className="text-xs text-muted-foreground">+{rest.length} more</p>
+      )}
+    </div>
+  );
+};
 
 const StatusPill = ({ status }) => (
   <Pill
@@ -226,10 +246,10 @@ const Delta = ({ cur, prev, label }) => {
   );
 };
 
-const StatCard = ({ label, value, children }) => (
+const StatCard = ({ label, value, tone = 'text-primary', labelTone = 'text-gold', children }) => (
   <div className={cardBase}>
-    <p className={cn(cardLabel, 'text-gold')}>{label}</p>
-    <p className={cn(cardValue, 'text-primary')}>{value}</p>
+    <p className={cn(cardLabel, labelTone)}>{label}</p>
+    <p className={cn(cardValue, tone)}>{value}</p>
     <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       {children}
     </div>
@@ -267,15 +287,41 @@ const Dashboard = ({ stats, prevStats, period, onPeriod, filter, onFilter }) => 
         <PeriodToggle value={period} onChange={onPeriod} />
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Revenue" value={formatINRWhole(stats.revenue)}>
-          <span>{formatCount(stats.paid)} paid orders</span>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        <StatCard
+          label="Paid revenue"
+          value={formatINRWhole(stats.revenue)}
+          tone="text-emerald-700"
+          labelTone="text-emerald-700/80"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Dot className={ORDER_STATUS_DOTS.paid} />
+            {formatCount(stats.paid)} paid orders
+          </span>
           <Delta cur={stats.revenue} prev={prevStats?.revenue} label={compare} />
         </StatCard>
+        <StatCard
+          label="Pending amount"
+          value={formatINRWhole(stats.pendingAmount)}
+          tone="text-amber-700"
+          labelTone="text-amber-700/80"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Dot className={ORDER_STATUS_DOTS.pending} />
+            {formatCount(stats.pending)} pending orders
+          </span>
+          <span>not paid yet · not in revenue</span>
+        </StatCard>
         <StatCard label="Orders" value={formatCount(stats.count)}>
-          <span className="inline-flex items-center gap-1.5"><Dot className={ORDER_STATUS_DOTS.paid} />{stats.paid} paid</span>
-          <span className="inline-flex items-center gap-1.5"><Dot className={ORDER_STATUS_DOTS.pending} />{stats.pending} pending</span>
-          <span className="inline-flex items-center gap-1.5"><Dot className={ORDER_STATUS_DOTS.failed} />{stats.failed} failed</span>
+          <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+            <Dot className={ORDER_STATUS_DOTS.paid} />{formatCount(stats.paid)} paid
+          </span>
+          <span className="inline-flex items-center gap-1.5 font-medium text-amber-700">
+            <Dot className={ORDER_STATUS_DOTS.pending} />{formatCount(stats.pending)} pending
+          </span>
+          <span className="inline-flex items-center gap-1.5 font-medium text-rose-700">
+            <Dot className={ORDER_STATUS_DOTS.failed} />{formatCount(stats.failed)} failed
+          </span>
           <Delta cur={stats.count} prev={prevStats?.count} label={compare} />
         </StatCard>
         <StatCard label="Pieces sold" value={formatCount(stats.pieces)}>
@@ -551,7 +597,7 @@ const AdminOrdersPage = () => {
               type="search"
               value={query}
               onChange={(e) => handleSearch(e.target.value)}
-              placeholder="Search order, customer, phone, city, status, flag…"
+              placeholder="Search order, product, customer, phone, city, status, flag…"
               aria-label="Search orders"
               className="w-full rounded-full border border-border bg-[hsl(var(--background))] py-2.5 pl-10 pr-10 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-gold transition-colors [&::-webkit-search-cancel-button]:hidden"
             />
@@ -588,7 +634,7 @@ const AdminOrdersPage = () => {
         </div>
 
         <div className="rounded-xl border border-border">
-          <Table className="min-w-[960px]">
+          <Table className="min-w-[1120px]">
             <TableHeader>
               <TableRow className="border-border hover:bg-transparent">
                 {COLUMNS.map((col) => (
@@ -623,6 +669,9 @@ const AdminOrdersPage = () => {
                     >
                       {orderDisplayId(o)}
                     </Link>
+                  </TableCell>
+                  <TableCell className="px-3 py-3.5">
+                    <ProductCell products={o.products} />
                   </TableCell>
                   <TableCell className="px-3 py-3.5 whitespace-nowrap text-muted-foreground">
                     {formatOrderDate(o.created)}

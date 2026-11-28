@@ -63,21 +63,34 @@ export function adminLogin(req, res) {
 }
 
 // Lean projection for the admin table: every order is returned so the client
-// can sort and search across all of them; heavy fields (items, addresses)
-// are only loaded on the detail page.
+// can sort and search across all of them. Line items are reduced to product
+// names here; full items and addresses are only loaded on the detail page.
 const ORDER_LIST_FIELDS = [
   'id', 'order_number', 'razorpay_order_id', 'created', 'customer_name',
   'customer_email', 'customer_phone', 'shipping_city', 'total_quantity',
-  'status', 'flag', 'amount_in_paise',
+  'status', 'flag', 'amount_in_paise', 'items_json',
 ].join(',');
+
+/** Unique, non-empty product titles of an order, in cart order. */
+function productNames(itemsJson) {
+  const items = Array.isArray(itemsJson) ? itemsJson : [];
+  const names = items
+    .map((i) => String(i?.title || i?.product_title || '').trim())
+    .filter(Boolean);
+  return [...new Set(names)];
+}
 
 export async function listOrders(req, res, next) {
   try {
-    const items = await pocketbaseClient.collection('orders').getFullList({
+    const records = await pocketbaseClient.collection('orders').getFullList({
       sort: '-created',
       fields: ORDER_LIST_FIELDS,
       batch: 500,
     });
+    const items = records.map(({ items_json: itemsJson, ...order }) => ({
+      ...order,
+      products: productNames(itemsJson),
+    }));
     return res.json({ items, totalItems: items.length });
   } catch (err) {
     return next(err);
