@@ -1,16 +1,19 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Helmet } from 'react-helmet';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
-import { Loader2, ShieldCheck } from 'lucide-react';
+import { Loader2, ShieldCheck, Truck } from 'lucide-react';
 import Breadcrumbs from '@/components/Breadcrumbs';
 import { useCart } from '@/context/CartContext';
 import { useAuth } from '@/contexts/AuthContext';
 import apiServerClient from '@/lib/apiServerClient';
-import { aggregatePackage } from '@/lib/productShipping';
+import { shippingLines } from '@/lib/productShipping';
 
 const formatINR = (cents) => `\u20b9${((cents || 0) / 100).toFixed(2)}`;
-const PACKAGING_DELHI_PAISE = 0; // ₹5 per piece within Delhi
-const PACKAGING_OUTSIDE_PAISE = 1500; // ₹15 per piece outside Delhi
+const PACKAGING_DELHI_PAISE = 500; // ₹5 per piece within Delhi
+const PACKAGING_OUTSIDE_PAISE = 1000; // ₹10 per piece outside Delhi
+// Estimated delivery time from order confirmation (shown in the Order Summary).
+const DELIVERY_DAYS_DELHI = '10–12';
+const DELIVERY_DAYS_OUTSIDE = '15–17';
 const RATE_ERROR_MSG =
   'Shipping rate could not be calculated. Please check your delivery pincode or try again.';
 const EWB_THRESHOLD_INR = 50000;
@@ -73,18 +76,34 @@ const CheckoutPage = () => {
   const totalQuantity = useMemo(() => items.reduce((s, i) => s + i.quantity, 0), [items]);
   const productAmount = totalPriceCents;
   const insideDelhi = useMemo(() => isDelhiDelivery(form), [form.state, form.city, form.pincode]);
+  // Until any delivery location is typed, show both timeframes rather than guessing.
+  const hasDeliveryAddress = Boolean(
+    (form.state || '').trim() || (form.city || '').trim() || (form.pincode || '').trim(),
+  );
   const packagingCharges = totalQuantity * (insideDelhi ? PACKAGING_DELHI_PAISE : PACKAGING_OUTSIDE_PAISE);
 
-  const pkg = useMemo(() => aggregatePackage(items), [items]);
+  // Whole order ships as one master carton; the API sizes it from these lines.
+  const shipment = useMemo(() => shippingLines(items), [items]);
 
   // deliveryCharges: only a real API rate (including explicit free = 0). Never default to 0.
   const deliveryCharges = shippingPaise == null ? 0 : shippingPaise;
   const shippingReady = shippingPaise != null && !shippingError;
-  const grandTotal = freightMode !== 'fod' ? productAmount + packagingCharges + (shippingReady ? deliveryCharges : 0) : productAmount + packagingCharges;
-  // process.env.FREIGHT_MODE;
+  // FOD = freight on delivery: courier charges are collected by the courier,
+  // so the online total is products + packaging and no live rate is required.
+  const isFod = freightMode === 'fod';
+  const grandTotal = isFod
+    ? productAmount + packagingCharges
+    : productAmount + packagingCharges + (shippingReady ? deliveryCharges : 0);
+  const pinComplete = String(form.pincode || '').replace(/\D/g, '').length === 6;
+  // Prepaid freight needs a confirmed courier rate; FOD only needs a valid pincode.
+  const canPay = isFod ? pinComplete : shippingReady;
 
-  // Recalculate shipping whenever pincode or cart package changes
+  // Re-quote when the pincode, cart or order value changes (the API ignores
+  // city/state, so editing those must not trigger another Delhivery call).
   useEffect(() => {
+    // Every run supersedes the previous quote - including the early exits
+    // below, so a late response can't resurface after the pincode is edited.
+    const reqId = ++rateReqId.current;
     const pin = String(form.pincode || '').replace(/\D/g, '').slice(0, 6);
 
     // Reset while waiting for a complete pincode
@@ -96,7 +115,7 @@ const CheckoutPage = () => {
       return undefined;
     }
 
-    if (!pkg.ok || pkg.package_weight_kg <= 0) {
+    if (!shipment.ok) {
       setShippingPaise(null);
       setShippingError(RATE_ERROR_MSG);
       setShippingMeta(null);
@@ -104,10 +123,10 @@ const CheckoutPage = () => {
       return undefined;
     }
 
-    const reqId = ++rateReqId.current;
     setShippingLoading(true);
     setShippingError('');
 
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
         const res = await apiServerClient.fetch('/delhivery/rate', {
@@ -115,23 +134,16 @@ const CheckoutPage = () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             delivery_pincode: pin,
-            delivery_state: form.state,
-            delivery_city: form.city,
-            weight_kg: pkg.package_weight_kg,
-            weight_gm: pkg.package_weight_gm,
             total_order_value: productAmount / 100,
-            package_length_cm: pkg.package_length_cm,
-            package_breadth_cm: pkg.package_breadth_cm,
-            package_height_cm: pkg.package_height_cm,
-            box_count: pkg.box_count,
-            dimensions: pkg.dimensions,
-            cod: false,
+            items: shipment.lines,
           }),
+          signal: controller.signal,
         });
 
-        if (rateReqId.current !== reqId) return;
-
         const data = await res.json().catch(() => ({}));
+
+        // Checked after the body is read: a newer run may have started meanwhile.
+        if (rateReqId.current !== reqId) return;
 
         if (!res.ok || data.calculable === false) {
           const msg = String(data.error || '').trim();
@@ -157,7 +169,8 @@ const CheckoutPage = () => {
           }
         }
       } catch (err) {
-        if (rateReqId.current !== reqId) return;
+        // Aborted (superseded or unmounted) - not an error.
+        if (controller.signal.aborted || rateReqId.current !== reqId) return;
         console.error('Shipping rate error:', err);
         setShippingPaise(null);
         setShippingError(RATE_ERROR_MSG);
@@ -169,22 +182,9 @@ const CheckoutPage = () => {
 
     return () => {
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [
-    form.pincode,
-    form.state,
-    form.city,
-    pkg.package_weight_kg,
-    pkg.package_weight_gm,
-    pkg.package_length_cm,
-    pkg.package_breadth_cm,
-    pkg.package_height_cm,
-    pkg.box_count,
-    pkg.dimensions,
-    pkg.ok,
-    productAmount,
-    items,
-  ]);
+  }, [form.pincode, shipment, productAmount]);
 
   if (items.length === 0) return <Navigate to="/cart" replace />;
 
@@ -200,7 +200,9 @@ const CheckoutPage = () => {
       setError('Please enter a valid 6-digit delivery pincode to calculate shipping.');
       return;
     }
-    if (!shippingReady) {
+    // Freight on delivery: shipping isn't part of the online payment, so a
+    // missing/failed courier quote must not block checkout.
+    if (!isFod && !shippingReady) {
       setError(shippingError || RATE_ERROR_MSG);
       return;
     }
@@ -231,20 +233,11 @@ const CheckoutPage = () => {
           amount_in_paise: grandTotal,
           product_amount_in_paise: productAmount,
           packaging_charges_in_paise: packagingCharges,
-          delivery_charges_in_paise: freightMode !== 'fod' ? deliveryCharges : 0,
+          delivery_charges_in_paise: isFod ? 0 : deliveryCharges,
           total_quantity: totalQuantity,
           owner_id: isAuthed ? user?.id : '',
           customer: { ...form, eway_bill: String(form.eway || '').replace(/\D/g, '') },
           shipping_meta: shippingMeta,
-          package: {
-            weight_gm: pkg.package_weight_gm,
-            weight_kg: pkg.package_weight_kg,
-            length_cm: pkg.package_length_cm,
-            breadth_cm: pkg.package_breadth_cm,
-            height_cm: pkg.package_height_cm,
-            box_count: pkg.box_count,
-            dimensions: pkg.dimensions,
-          },
           items: items.map((i) => ({
             product_id: i.product.id,
             product_title: i.product.title,
@@ -343,8 +336,6 @@ const CheckoutPage = () => {
     }
   };
 
-  const pinComplete = String(form.pincode || '').replace(/\D/g, '').length === 6;
-
   return (
     <>
       <Helmet>
@@ -409,7 +400,7 @@ const CheckoutPage = () => {
               <p className="text-xs text-muted-foreground mt-3">
                 {insideDelhi
                   ? `Delivery within Delhi — Master Packaging Charges: ₹5 × ${totalQuantity} units = ${formatINR(packagingCharges)}.`
-                  : `Delivery outside Delhi — Master Packaging Charges of ₹15 × ${totalQuantity} units = ${formatINR(packagingCharges)} will be added.`}
+                  : `Delivery outside Delhi — Master Packaging Charges of ₹10 × ${totalQuantity} units = ${formatINR(packagingCharges)} will be added.`}
               </p>
               <p className="text-xs text-muted-foreground mt-1">
                 Enter your 6-digit pincode to calculate live courier shipping charges.
@@ -425,12 +416,16 @@ const CheckoutPage = () => {
 
             <button
               type="submit"
-              disabled={loading || hasBelowMoq || !shippingReady || shippingLoading}
+              disabled={loading || hasBelowMoq || !canPay || (!isFod && shippingLoading)}
               className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-primary text-primary-foreground py-3.5 text-sm tracking-wide hover:bg-[hsl(133_23%_33%)] transition-all disabled:opacity-50"
             >
-              {(loading || shippingLoading) && <Loader2 className="h-4 w-4 animate-spin" />}
+              {(loading || (!isFod && shippingLoading)) && <Loader2 className="h-4 w-4 animate-spin" />}
               <ShieldCheck className="h-4 w-4" />
-              {shippingReady ? `Pay ${formatINR(grandTotal)} Securely` : 'Enter pincode to calculate shipping'}
+              {canPay
+                ? `Pay ${formatINR(grandTotal)} Securely`
+                : isFod
+                  ? 'Enter your 6-digit pincode to continue'
+                  : 'Enter pincode to calculate shipping'}
             </button>
 
             <p className="text-xs text-muted-foreground text-center">
@@ -482,15 +477,48 @@ const CheckoutPage = () => {
                     </span>
                   )}
                   {!shippingLoading && pinComplete && shippingError && (
-                    <span className="text-destructive text-xs block max-w-[16rem] leading-snug">{shippingError}</span>
+                    isFod ? (
+                      // Not an error for FOD: the courier collects shipping on delivery.
+                      <span className="text-muted-foreground text-xs">Payable on delivery</span>
+                    ) : (
+                      <span className="text-destructive text-xs block max-w-[16rem] leading-snug">{shippingError}</span>
+                    )
                   )}
                   {!shippingLoading && shippingReady && formatINR(deliveryCharges)}
+                  {!shippingLoading && shippingReady && isFod && (
+                    // Shown for reference only: not included in the Grand Total.
+                    <span className="block text-[11px] text-muted-foreground">payable on delivery</span>
+                  )}
                 </span>
               </div>
-              {freightMode === 'fod' && <div className="text-xs text-red-500">Shipping charges will be collected at the time of delivery.</div>}
+              {isFod && <div className="text-xs text-red-500">Shipping charges will be collected at the time of delivery.</div>}
+              <div className="flex items-start gap-2.5 rounded-xl bg-[hsl(var(--background))] px-3.5 py-3 text-xs leading-relaxed text-primary">
+                <Truck className="h-4 w-4 shrink-0 text-gold mt-px" strokeWidth={1.75} />
+                <span>
+                  {!hasDeliveryAddress ? (
+                    <>
+                      Delivery in <strong className="font-medium">{DELIVERY_DAYS_DELHI} days</strong> within Delhi
+                      and <strong className="font-medium">{DELIVERY_DAYS_OUTSIDE} days</strong> across the rest of India.
+                    </>
+                  ) : (
+                    <>
+                      Your order will be delivered within{' '}
+                      <strong className="font-medium">
+                        {insideDelhi ? DELIVERY_DAYS_DELHI : DELIVERY_DAYS_OUTSIDE} days
+                      </strong>{' '}
+                      of order confirmation.
+                    </>
+                  )}
+                </span>
+              </div>
               <div className="flex justify-between text-lg text-primary font-medium pt-3 border-t border-border">
-                <span>Grand Total</span>
-                <span>{shippingReady ? formatINR(grandTotal) : '—'}</span>
+                <span>
+                  Grand Total
+                  {isFod && (
+                    <span className="block text-[11px] font-normal text-muted-foreground">excl. shipping (paid on delivery)</span>
+                  )}
+                </span>
+                <span>{canPay ? formatINR(grandTotal) : '—'}</span>
               </div>
             </div>
 

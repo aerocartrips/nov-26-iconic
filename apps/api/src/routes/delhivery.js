@@ -6,6 +6,7 @@
  * A Delhivery failure never deletes a paid order.
  */
 import pocketbaseClient from "../utils/pocketbaseClient.js";
+import logger from "../utils/logger.js";
 
 import {
   canBook,
@@ -51,7 +52,6 @@ import {
   extractUrl,
   hasBookedLr,
   isCancellable,
-  normalizeBoxDimensions,
   orderItems,
   packageFromItems,
   validateOrderForShipment,
@@ -454,17 +454,21 @@ export async function getRate(
     );
   }
 
-  let weightKg =
-    Number(body.weight_kg);
+  // Cart lines (per-unit size/weight × quantity) are packed here into the
+  // same single master carton that booking uses, so quote == shipment.
+  // Legacy clients send pre-grouped `dimensions` + a total weight instead.
+  const pkg =
+    packageFromItems(
+      Array.isArray(body.items) &&
+        body.items.length
+        ? body.items
+        : body.dimensions,
+    );
 
-  if (
-    !(weightKg > 0) &&
-    body.weight_gm
-  ) {
-    weightKg =
-      Number(body.weight_gm) /
-      1000;
-  }
+  const weightKg =
+    pkg.weight_kg ||
+    Number(body.weight_kg) ||
+    Number(body.weight_gm) / 1000;
 
   if (
     !(weightKg > 0) ||
@@ -475,6 +479,16 @@ export async function getRate(
       422,
       "Shipping rate could not be calculated. Please check the package weight.",
       "missing_weight",
+    );
+  }
+
+  // Delhivery rejects a quote without box dimensions.
+  if (!pkg.dimensions.length) {
+    return failRate(
+      res,
+      422,
+      "Shipping rate could not be calculated. Please check the package size.",
+      "missing_dimensions",
     );
   }
 
@@ -498,65 +512,35 @@ export async function getRate(
       ? orderValue
       : 0;
 
-  const boxCount =
-    Math.max(
-      1,
-      Math.round(
-        Number(
-          body.box_count,
-        ),
-      ) || 1,
-    );
-
-  const pl =
-    Number(
-      body.package_length_cm,
-    ) || 0;
-
-  const pb =
-    Number(
-      body.package_breadth_cm,
-    ) || 0;
-
-  const ph =
-    Number(
-      body.package_height_cm,
-    ) || 0;
-
-  const rawDimensions =
-    Array.isArray(
-      body.dimensions,
-    ) &&
-    body.dimensions.length
-      ? body.dimensions
-      : pl && pb && ph
-        ? [
-            {
-              length_cm: pl,
-              width_cm: pb,
-              height_cm: ph,
-              box_count:
-                boxCount,
-            },
-          ]
-        : null;
-
-  const dimensions =
-    rawDimensions
-      ? normalizeBoxDimensions(
-          rawDimensions,
-          boxCount,
-        )
-      : null;
-
   try {
-    const svc =
-      await checkServiceability(
-        deliveryPincode,
-        weightKg,
-      );
+    // Independent calls: run them concurrently to halve checkout latency.
+    // allSettled, so a definitive "unserviceable" still wins when the
+    // freight call fails (e.g. times out) for that same pincode.
+    const [svcRes, quoteRes] =
+      await Promise.allSettled([
+        checkServiceability(
+          deliveryPincode,
+          weightKg,
+        ),
+        getFreightQuote(
+          buildQuotePayload({
+            pin: deliveryPincode,
+            weightKg,
+            invoiceValue,
+            dimensions:
+              pkg.dimensions,
+          }),
+        ),
+      ]);
 
-    if (!svc.serviceable) {
+    // checkServiceability only rejects when Delhivery is not configured.
+    if (svcRes.status === "rejected") {
+      throw svcRes.reason;
+    }
+
+    const svc = svcRes.value;
+
+    if (svc.status === "unserviceable") {
       return failRate(
         res,
         200,
@@ -569,16 +553,22 @@ export async function getRate(
       );
     }
 
-    const result =
-      await getFreightQuote(
-        buildQuotePayload({
-          pin: deliveryPincode,
-          weightKg,
-          invoiceValue,
-          dimensions,
-          boxCount,
-        }),
+    if (svc.status === "error") {
+      logger.warn(
+        "[delhivery] serviceability check failed; relying on freight estimate",
+        {
+          pincode: deliveryPincode,
+          http_status: svc.http_status,
+          error: svc.error,
+        },
       );
+    }
+
+    if (quoteRes.status === "rejected") {
+      throw quoteRes.reason;
+    }
+
+    const result = quoteRes.value;
 
     const quote =
       extractQuote(
@@ -652,6 +642,18 @@ export async function getRate(
       weight_kg:
         quote.charged_weight ||
         +weightKg.toFixed(3),
+
+      // The quoted shipment: always one master carton.
+      package: {
+        box_count:
+          pkg.box_count,
+        length_cm:
+          pkg.length_cm,
+        breadth_cm:
+          pkg.breadth_cm,
+        height_cm:
+          pkg.height_cm,
+      },
 
       oda: Boolean(svc.oda),
     });
@@ -949,7 +951,21 @@ export async function createShipmentCore(
         v.pkg.weight_kg,
       );
 
-    if (!svc.serviceable) {
+    // Sequential on purpose: never manifest to a pin Delhivery has rejected.
+    // A failed pre-check is not a rejection; /manifest validates pins itself.
+    if (svc.status === "error") {
+      logger.warn(
+        "[delhivery] serviceability check failed before booking; continuing",
+        {
+          order_id: order.id,
+          pincode: dropPin,
+          http_status: svc.http_status,
+          error: svc.error,
+        },
+      );
+    }
+
+    if (svc.status === "unserviceable") {
       const msg =
         "Delivery pincode is not serviceable for Delhivery B2B.";
 

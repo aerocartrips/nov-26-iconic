@@ -50,13 +50,38 @@ export const ORDER_FLAGS = [
   { value: 'canceled', label: 'Canceled', pill: 'bg-rose-50 text-rose-700 ring-rose-200', dot: 'bg-rose-500' },
 ];
 
-const FLAG_BY_VALUE = Object.fromEntries(ORDER_FLAGS.map((f, rank) => [f.value, { ...f, rank }]));
+/** Admin-only tracking flag for quote requests; empty means "new". Workflow order. */
+export const QUOTE_FLAGS = [
+  { value: 'new', label: 'New', pill: 'bg-sky-50 text-sky-700 ring-sky-200', dot: 'bg-sky-500' },
+  { value: 'seen', label: 'Seen', pill: 'bg-slate-100 text-slate-700 ring-slate-300', dot: 'bg-slate-500' },
+  { value: 'replied', label: 'Replied', pill: 'bg-violet-50 text-violet-700 ring-violet-200', dot: 'bg-violet-500' },
+  { value: 'quoted', label: 'Quote sent', pill: 'bg-amber-50 text-amber-700 ring-amber-200', dot: 'bg-amber-500' },
+  { value: 'won', label: 'Won', pill: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500' },
+  { value: 'cancelled', label: 'Cancelled', pill: 'bg-rose-50 text-rose-700 ring-rose-200', dot: 'bg-rose-500' },
+];
 
-const isFlag = (value) => Object.prototype.hasOwnProperty.call(FLAG_BY_VALUE, value);
+/**
+ * Lookup helpers for a flag list: `of(record)` returns the record's flag or the
+ * first (default) value; `meta(value)` returns the flag config plus its `rank`.
+ * Own-property checks so values like "toString" never count as flags.
+ */
+const flagSet = (flags) => {
+  const byValue = Object.fromEntries(flags.map((f, rank) => [f.value, { ...f, rank }]));
+  const fallback = flags[0].value;
+  const has = (value) => Object.prototype.hasOwnProperty.call(byValue, value);
+  return {
+    of: (record) => (has(record?.flag) ? record.flag : fallback),
+    meta: (value) => byValue[has(value) ? value : fallback],
+  };
+};
 
-export const orderFlag = (order) => (isFlag(order?.flag) ? order.flag : 'new');
+const orderFlags = flagSet(ORDER_FLAGS);
+export const orderFlag = orderFlags.of;
+export const flagMeta = orderFlags.meta;
 
-export const flagMeta = (value) => (isFlag(value) ? FLAG_BY_VALUE[value] : FLAG_BY_VALUE.new);
+const quoteFlags = flagSet(QUOTE_FLAGS);
+export const quoteFlag = quoteFlags.of;
+export const quoteFlagMeta = quoteFlags.meta;
 
 export const formatOrderDate = (iso) => {
   if (!iso) return '';

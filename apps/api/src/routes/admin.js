@@ -6,6 +6,9 @@ const STATUSES = new Set(['pending', 'approved', 'rejected']);
 const ORDER_FLAGS = new Set([
   'new', 'pending', 'successful', 'delivered', 'complete', 'canceled',
 ]);
+const QUOTE_FLAGS = new Set([
+  'new', 'seen', 'replied', 'quoted', 'won', 'cancelled',
+]);
 const PATCH_KEYS = new Set([
   'status', 'review_text', 'featured', 'verified_purchase', 'admin_notes',
 ]);
@@ -99,7 +102,7 @@ export async function listOrders(req, res, next) {
 
 const QUOTE_LIST_FIELDS = [
   'id', 'created', 'full_name', 'company', 'email', 'phone', 'city',
-  'category', 'product_name', 'quantity', 'message',
+  'category', 'product_name', 'quantity', 'message', 'flag',
 ].join(',');
 
 /** Every quote request, newest first (collection is superuser-read only). */
@@ -126,20 +129,28 @@ export async function getOrder(req, res, next) {
   }
 }
 
-/** Only the admin tracking `flag` is writable; payment `status` is never touched. */
-export async function patchOrder(req, res, next) {
-  const flag = String(req.body?.flag ?? '');
-  if (!ORDER_FLAGS.has(flag)) {
-    return res.status(400).json({ error: 'Invalid flag.' });
-  }
-  try {
-    const updated = await pocketbaseClient.collection('orders').update(req.params.id, { flag });
-    return res.json(updated);
-  } catch (err) {
-    if (notFound(err, res, 'Order')) return undefined;
-    return next(err);
-  }
+/**
+ * PATCH handler that writes only the admin tracking `flag` (validated against
+ * `allowed`); every other field, e.g. an order's payment `status`, is untouched.
+ */
+function flagPatcher(collection, allowed, label) {
+  return async (req, res, next) => {
+    const flag = String(req.body?.flag ?? '');
+    if (!allowed.has(flag)) {
+      return res.status(400).json({ error: 'Invalid flag.' });
+    }
+    try {
+      const updated = await pocketbaseClient.collection(collection).update(req.params.id, { flag });
+      return res.json(updated);
+    } catch (err) {
+      if (notFound(err, res, label)) return undefined;
+      return next(err);
+    }
+  };
 }
+
+export const patchOrder = flagPatcher('orders', ORDER_FLAGS, 'Order');
+export const patchQuote = flagPatcher('quote_requests', QUOTE_FLAGS, 'Quote request');
 
 export async function listReviews(req, res, next) {
   try {

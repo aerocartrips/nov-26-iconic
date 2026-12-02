@@ -11,8 +11,10 @@ const HOSTINGER_STORE_ID = 'store_01KYAEW73P06SE72FAQEVDVSZQ';
 
 // ---- Business rules (enforced server-side, cannot be bypassed by the client) ----
 const MOQ = 100; // Minimum Order Quantity per product line
-const PACKAGING_DELHI_PAISE = 0; // ₹5 per piece within Delhi 0 for test
-const PACKAGING_OUTSIDE_PAISE = 1500; // ₹15 per piece outside Delhi
+// Must match PACKAGING_* in apps/web/src/pages/CheckoutPage.jsx (display only;
+// the amount actually charged is always computed here).
+const PACKAGING_DELHI_PAISE = 500; // ₹5 per piece within Delhi
+const PACKAGING_OUTSIDE_PAISE = 1000; // ₹10 per piece outside Delhi
 
 function getRazorpay() {
   if (!KEY_ID || !KEY_SECRET) throw new Error('RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET missing in apps/api/.env');

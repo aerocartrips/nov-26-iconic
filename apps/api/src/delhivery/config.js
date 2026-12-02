@@ -228,11 +228,6 @@ export const DEFAULT_HSN = (
  */
 export const EWB_THRESHOLD_INR = 50_000;
 
-/**
- * Volumetric divisor used by the application's weight calculation.
- */
-export const VOLUMETRIC_DIVISOR = 5_000;
-
 /* -------------------------------------------------------------------------- */
 /* Admin                                                                      */
 /* -------------------------------------------------------------------------- */

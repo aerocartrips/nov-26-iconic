@@ -156,53 +156,23 @@ export function buildLineShippingMeta(product, variant) {
 }
 
 /**
- * Aggregate cart lines for Delhivery B2B: each unit is one box.
- * Weight = Σ (unit_weight × qty). Dimensions grouped by L×B×H with matching box_count.
+ * Cart → per-unit shipping lines for the Delhivery rate API.
+ * The API packs every unit into ONE master carton (packageFromItems in
+ * apps/api/src/delhivery/shipment.js), so the client reports only each
+ * unit's size/weight and quantity - never a box count.
  */
-export function aggregatePackage(items) {
-  let totalWeightGm = 0;
-  let boxCount = 0;
-  let maxL = 0;
-  let maxB = 0;
-  let maxH = 0;
-  const missing = [];
-  const groups = new Map();
+export function shippingLines(items) {
+  const lines = [];
+  let weightGm = 0;
 
   for (const item of items || []) {
-    const qty = Math.max(0, Math.round(Number(item.quantity) || 0));
+    const qty = Math.max(0, Math.round(Number(item?.quantity) || 0));
     if (!qty) continue;
-    const meta = item.shipping || {};
-    const w = Number(meta.weight_gm) || 0;
-    const l = Number(meta.length_cm) || 0;
-    const b = Number(meta.breadth_cm) || 0;
-    const h = Number(meta.height_cm) || 0;
 
-    if (w <= 0) missing.push(`${item.product?.title || 'Item'}: weight`);
-    if (!l || !b || !h) missing.push(`${item.product?.title || 'Item'}: dimensions`);
-
-    totalWeightGm += w * qty;
-    boxCount += qty;
-    if (l > maxL) maxL = l;
-    if (b > maxB) maxB = b;
-    if (h > maxH) maxH = h;
-
-    if (l && b && h) {
-      const key = `${l}x${b}x${h}`;
-      const prev = groups.get(key);
-      if (prev) prev.box_count += qty;
-      else groups.set(key, { length_cm: l, width_cm: b, height_cm: h, box_count: qty });
-    }
+    const { weight_gm, length_cm, breadth_cm, height_cm } = item.shipping || {};
+    weightGm += (Number(weight_gm) || 0) * qty;
+    lines.push({ quantity: qty, weight_gm, length_cm, breadth_cm, height_cm });
   }
 
-  return {
-    package_weight_gm: totalWeightGm,
-    package_weight_kg: totalWeightGm > 0 ? +(totalWeightGm / 1000).toFixed(3) : 0,
-    package_length_cm: maxL || null,
-    package_breadth_cm: maxB || null,
-    package_height_cm: maxH || null,
-    box_count: Math.max(1, boxCount),
-    dimensions: [...groups.values()],
-    missing,
-    ok: totalWeightGm > 0,
-  };
+  return { lines, ok: weightGm > 0 };
 }

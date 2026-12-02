@@ -1,6 +1,6 @@
-import { TIMEOUT_MS } from "./config.js";
+import { pinCode, TIMEOUT_MS } from "./config.js";
 import { buildManifestForm } from "./shipment.js";
-import { delhiveryRequest, isApiSuccess } from "./http.js";
+import { delhiveryRequest, pickMessage, sanitize } from "./http.js";
 
 const serviceabilityCache = new Map();
 const SERVICEABILITY_TTL_MS = 15 * 60 * 1000;
@@ -59,27 +59,85 @@ function isNo(value) {
   return value === false || value === "N" || value === "n";
 }
 
-export function parseServiceability(data, pincode) {
+/**
+ * Delhivery answers an unserviceable pin with HTTP 400
+ * `"pin: 999999 is not serviceable."` - the same status it uses for
+ * request validation errors - so the message is the only discriminator.
+ */
+const UNSERVICEABLE_RE = /\b(?:not|non)[\s-]?serviceable\b|\bunserviceable\b/i;
+
+/**
+ * GET /pincode-service validates `weight` as a positive integer and rejects
+ * fractional values (HTTP 400 "weight: value is not a valid integer").
+ * Round up so the check is never made for less than the real weight.
+ */
+function serviceabilityWeight(weightKg) {
+  const kg = Number(weightKg);
+
+  return Number.isFinite(kg) && kg > 0
+    ? Math.max(1, Math.ceil(kg))
+    : 1;
+}
+
+function serviceabilityResult(pincode, status, extra = {}) {
+  return {
+    status,
+    serviceable: status === "serviceable",
+    pincode: String(pincode),
+    city: "",
+    state: "",
+    oda: false,
+    ...extra,
+  };
+}
+
+/**
+ * Classify a /pincode-service response.
+ *
+ *   "serviceable"   Delhivery confirmed the pin.
+ *   "unserviceable" Delhivery explicitly rejected the pin.
+ *   "error"         Anything else (validation, auth, 5xx, unknown shape).
+ *                   This is NOT a verdict on the pin; callers decide.
+ */
+function parseServiceability(result, pincode) {
+  const data = result?.data;
+
+  if (!result?.ok || data?.success === false) {
+    const message =
+      sanitize(pickMessage(data)) ||
+      `Serviceability check failed (HTTP ${result?.status || "unknown"})`;
+
+    return serviceabilityResult(
+      pincode,
+      UNSERVICEABLE_RE.test(message) ? "unserviceable" : "error",
+      { error: message, http_status: result?.status },
+    );
+  }
+
   const row = firstRow(data);
 
   const flag =
     row.lm_serviceable ??
     row.serviceable ??
     row.prepaid ??
-    row.fm_serviceable ??
-    data?.success;
+    row.fm_serviceable;
 
-  const serviceable =
-    isYes(flag) ||
-    (data?.success === true && !isNo(flag));
+  const status = isNo(flag)
+    ? "unserviceable"
+    : isYes(flag) || data?.success === true
+      ? "serviceable"
+      : "error";
 
-  return {
-    serviceable: Boolean(serviceable),
+  return serviceabilityResult(pincode, status, {
     pincode: String(row.pincode || pincode),
     city: row.city || "",
     state: row.state || "",
     oda: Boolean(row.oda),
-  };
+    ...(status === "error" && {
+      error: "Unrecognised serviceability response",
+      http_status: result.status,
+    }),
+  });
 }
 
 /**
@@ -111,50 +169,51 @@ function toForm(fields) {
   return form;
 }
 
-/** GET /pincode-service/{pincode}?weight= */
+/**
+ * GET /pincode-service/{pincode}?weight=<whole kg>
+ *
+ * Never throws for upstream/network failures (only when Delhivery is not
+ * configured): those come back as status "error" so a flaky pre-check
+ * cannot masquerade as an unserviceable pincode. Definitive answers are
+ * cached; errors are not.
+ */
 export async function checkServiceability(
   pincode,
   weightKg = 1,
 ) {
-  const pin = String(pincode || "")
-    .replace(/\D/g, "")
-    .slice(0, 6);
-
-  const weight =
-    Number(weightKg) > 0
-      ? Number(weightKg)
-      : 1;
-
-  const key = `${pin}:${weight.toFixed(2)}`;
+  const pin = pinCode(pincode);
+  const weight = serviceabilityWeight(weightKg);
+  const key = `${pin}:${weight}`;
 
   const cached = cacheGet(key);
 
   if (cached) {
-    return {
-      ...cached,
-      cached: true,
-    };
+    return { ...cached, cached: true };
   }
 
-  const result = await delhiveryRequest(
-    "GET",
-    `/pincode-service/${pin}`,
-    {
-      query: { weight },
-      timeout: TIMEOUT_MS.serviceability,
-    },
-  );
+  let result;
 
-  const parsed = parseServiceability(
-    result.data,
-    pin,
-  );
+  try {
+    result = await delhiveryRequest(
+      "GET",
+      `/pincode-service/${pin}`,
+      {
+        query: { weight },
+        timeout: TIMEOUT_MS.serviceability,
+      },
+    );
+  } catch (err) {
+    if (err?.notConfigured) throw err;
 
-  parsed.ok =
-    isApiSuccess(result) ||
-    parsed.serviceable;
+    return serviceabilityResult(pin, "error", {
+      error: sanitize(err?.message) || "Serviceability request failed",
+      http_status: err?.status,
+    });
+  }
 
-  if (parsed.ok) {
+  const parsed = parseServiceability(result, pin);
+
+  if (parsed.status !== "error") {
     cacheSet(key, parsed);
   }
 

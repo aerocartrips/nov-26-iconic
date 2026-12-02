@@ -35,6 +35,24 @@ export function getProductWhatsAppUrl(product = {}) {
   return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(lines.join(" "))}`;
 }
 
+/**
+ * wa.me link to message a customer (admin replies). Accepts the free-text
+ * phone formats customers type — "98xxxxxxxx", "098xxxxxxxx", "+91 98xxx xxxxx",
+ * "0091…" — and assumes India (+91) when no country code is given.
+ * Returns null when the number can't be a valid WhatsApp number.
+ * @param {string} phone
+ * @param {string} [text] prefilled message
+ */
+export function getCustomerWhatsAppUrl(phone, text = "") {
+  let digits = String(phone || "").replace(/\D/g, "");
+  if (digits.startsWith("00")) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  if (digits.length === 10) digits = `91${digits}`;
+  if (digits.length < 11 || digits.length > 15) return null;
+  const query = text ? `?text=${encodeURIComponent(text)}` : "";
+  return `https://wa.me/${digits}${query}`;
+}
+
 export const EMAIL = "support@iconichandicraft.com";
 
 export const SOCIAL_LINKS = {

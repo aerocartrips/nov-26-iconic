@@ -4,7 +4,6 @@ import {
   SELLER,
   SELLER_GSTIN,
   SELLER_PAN,
-  VOLUMETRIC_DIVISOR,
   pinCode,
 } from "./config.js";
 
@@ -90,128 +89,136 @@ function round3(value) {
 
 /* -------------------------------------------------------------------------- */
 /* PACKAGE CALCULATION                                                        */
+/*                                                                            */
+/* Every order ships as ONE master carton: all units are packed together at  */
+/* dispatch, so Delhivery must see 1 box (1 label, 1 pickup piece) - never    */
+/* one box per unit. Delhivery models a shipment as box groups                */
+/* { L, W, H, box_count } plus the combined weight, and prices LTL on volume  */
+/* (charged_wt = L·W·H / 4500), so the carton estimate keeps the units' total */
+/* volume and the freight quote matches what the packed carton will cost.     */
 /* -------------------------------------------------------------------------- */
 
-export function packageFromItems(items) {
-  let deadKg = 0;
-  let boxCount = 0;
+/** Beyond this many units the O(n log n) grid search gives way to O(1). */
+const MAX_GRID_UNITS = 10_000;
 
-  const groups = new Map();
+/** Whole cm, tolerant of float noise (5 × 16.2 = 81.00000000000001). */
+const ceilCm = (n) => Math.max(1, Math.ceil(n - 1e-6));
 
-  for (const item of items || []) {
-    const qty = Math.max(
-      0,
-      Math.round(Number(item.quantity) || 0),
-    );
+/**
+ * Tightest grid of `qty` identical units (nx·ny·nz ≥ qty), scored by
+ * board area - which keeps it near-cubic and the spare slots few - then
+ * by volume. 100 × 21×16×11 → 4×5×5 → 84×80×55 (no wasted volume).
+ */
+function gridCarton([l, w, h], qty) {
+  let best = [l, w, h];
+  let bestArea = Infinity;
+  let bestVolume = Infinity;
 
-    if (!qty) continue;
+  for (let nx = 1; nx <= qty; nx++) {
+    for (let ny = 1, maxNy = Math.ceil(qty / nx); ny <= maxNy; ny++) {
+      const L = nx * l;
+      const W = ny * w;
+      const H = Math.ceil(qty / (nx * ny)) * h;
+      const area = L * W + L * H + W * H;
+      const volume = L * W * H;
 
-    const weightGm = num(
-      item.weight_gm ||
-      item.shipping?.weight_gm,
-    );
-
-    const length = num(
-      item.length_cm ||
-      item.shipping?.length_cm,
-    );
-
-    const breadth = num(
-      item.breadth_cm ||
-      item.shipping?.breadth_cm,
-    );
-
-    const height = num(
-      item.height_cm ||
-      item.shipping?.height_cm,
-    );
-
-    deadKg +=
-      (weightGm / 1000) * qty;
-
-    boxCount += qty;
-
-    /*
-     * Keep dimensions grouped.
-     * Example:
-     * 3x3x3 x 100 pieces
-     */
-    if (
-      length &&
-      breadth &&
-      height
-    ) {
-      const key =
-        `${length}x${breadth}x${height}`;
-
-      const previous = groups.get(key);
-
-      if (previous) {
-        previous.box_count += qty;
-      } else {
-        groups.set(key, {
-          length_cm: length,
-          width_cm: breadth,
-          height_cm: height,
-          box_count: qty,
-        });
+      if (area < bestArea || (area === bestArea && volume < bestVolume)) {
+        best = [L, W, H];
+        bestArea = area;
+        bestVolume = volume;
       }
     }
   }
 
-  const dimensions = [
-    ...groups.values(),
-  ];
+  return best;
+}
 
-  /*
-   * Volumetric weight:
-   *
-   * L x W x H x box_count / 5000
-   */
-  const volumetricKg =
-    dimensions.reduce(
-      (sum, dimension) =>
-        sum +
-        (
-          dimension.length_cm *
-          dimension.width_cm *
-          dimension.height_cm *
-          dimension.box_count
-        ) /
-          VOLUMETRIC_DIVISOR,
-      0,
-    );
+/**
+ * Mixed unit sizes: the near-cube holding the total `volume` that still
+ * fits the largest unit on every axis ([a, b, c] sorted descending).
+ */
+function cubeCarton(volume, [a, b, c]) {
+  const side = Math.cbrt(volume);
+  if (side >= a) return [side, side, side];
 
-  const primary =
-    dimensions[0] || {
-      length_cm: 0,
-      width_cm: 0,
-      height_cm: 0,
-    };
+  const face = Math.sqrt(volume / a);
+  if (face >= b) return [a, face, face];
+
+  return [a, b, Math.max(c, volume / (a * b))];
+}
+
+/**
+ * Outer size of the master carton, cm, longest side first.
+ * `largest` = per-axis maximum of the (sorted) unit sizes.
+ * Empty when there is nothing measurable to pack.
+ */
+function masterCarton(sizes, volume, largest) {
+  if (!sizes.length || !Number.isFinite(volume)) return [];
+
+  const [only] = sizes;
+  const dims =
+    sizes.length === 1 && only.qty <= MAX_GRID_UNITS
+      ? gridCarton(only.dims, only.qty)
+      : cubeCarton(volume, largest);
+
+  return dims.map(ceilCm).sort((x, y) => y - x);
+}
+
+/**
+ * Pack an order into its single master carton.
+ *
+ * Lines are order/cart items ({ quantity, weight_gm, length_cm, breadth_cm,
+ * height_cm } per unit, optionally under `shipping`); legacy box groups
+ * ({ box_count, width_cm, ... }) are accepted too.
+ */
+export function packageFromItems(items) {
+  let weightKg = 0;
+  let volume = 0;
+  const largest = [0, 0, 0];
+  const sizes = new Map();
+
+  // Request input: anything but an array (object, number…) packs nothing.
+  for (const item of Array.isArray(items) ? items : []) {
+    const ship = item?.shipping || {};
+    const qty = Math.round(num(item?.quantity ?? item?.box_count));
+    if (!qty) continue;
+
+    weightKg += (num(item.weight_gm || ship.weight_gm) / 1000) * qty;
+
+    const dims = [
+      num(item.length_cm || ship.length_cm),
+      num(item.breadth_cm || item.width_cm || ship.breadth_cm),
+      num(item.height_cm || ship.height_cm),
+    ];
+    if (!dims.every(Boolean)) continue;
+
+    // Orientation-free: 8×6×4 and 6×8×4 in are the same unit.
+    dims.sort((x, y) => y - x);
+    volume += dims[0] * dims[1] * dims[2] * qty;
+
+    for (let i = 0; i < 3; i++) {
+      if (dims[i] > largest[i]) largest[i] = dims[i];
+    }
+
+    const key = dims.join("x");
+    const size = sizes.get(key);
+    if (size) size.qty += qty;
+    else sizes.set(key, { dims, qty });
+  }
+
+  const [length_cm = 0, breadth_cm = 0, height_cm = 0] =
+    masterCarton([...sizes.values()], volume, largest);
 
   return {
-    weight_kg: round3(deadKg),
-
-    chargeable_kg: round3(
-      Math.max(
-        deadKg,
-        volumetricKg,
-      ) || deadKg,
-    ),
-
-    length_cm:
-      primary.length_cm,
-
-    breadth_cm:
-      primary.width_cm,
-
-    height_cm:
-      primary.height_cm,
-
-    box_count:
-      Math.max(1, boxCount),
-
-    dimensions,
+    // Absurd input (overflow) yields 0, which callers reject as missing.
+    weight_kg: Number.isFinite(weightKg) ? round3(weightKg) : 0,
+    box_count: 1,
+    length_cm,
+    breadth_cm,
+    height_cm,
+    dimensions: length_cm
+      ? [{ length_cm, width_cm: breadth_cm, height_cm, box_count: 1 }]
+      : [],
   };
 }
 
@@ -959,7 +966,7 @@ export function validateOrderForShipment(order) {
 /* DIMENSIONS                                                                 */
 /* -------------------------------------------------------------------------- */
 
-export function normalizeBoxDimensions(
+function normalizeBoxDimensions(
   input,
   fallbackBoxCount = 1,
 ) {
@@ -1050,12 +1057,12 @@ export function normalizeBoxDimensions(
 /* QUOTE PAYLOAD                                                              */
 /* -------------------------------------------------------------------------- */
 
+/** POST /freight/estimate body. `dimensions` comes from packageFromItems(). */
 export function buildQuotePayload({
   pin,
   weightKg,
   invoiceValue,
   dimensions,
-  boxCount,
 }) {
   const payload = {
     weight_g: Math.round(
@@ -1088,7 +1095,6 @@ export function buildQuotePayload({
   const boxes =
     normalizeBoxDimensions(
       dimensions,
-      boxCount,
     );
 
   if (boxes.length) {

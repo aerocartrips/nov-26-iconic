@@ -4,8 +4,14 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Loader2, Package, LogOut, Star, Search, X, Pencil, Check,
   ArrowUpDown, ArrowUp, ArrowDown, ArrowRight, AlertTriangle, TrendingUp, TrendingDown,
-  FileText, Mail, Phone, ChevronDown,
+  FileText, Mail, MessageCircle, ChevronDown, ShoppingBag, ExternalLink, ImageOff, RefreshCw,
 } from 'lucide-react';
+import { getCustomerWhatsAppUrl } from '@/lib/site';
+import { getAllStoreProducts, clearStoreProductsCache } from '@/hooks/useStoreCategoryProducts';
+import { getVariantDimensions, formatDimensions, formatWeight } from '@/lib/productShipping';
+import {
+  Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription,
+} from '@/components/ui/sheet';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { useAdminAuth } from '@/contexts/AdminAuthContext';
@@ -27,6 +33,9 @@ import {
   isPaidOrder,
   flagMeta,
   ORDER_FLAGS,
+  QUOTE_FLAGS,
+  quoteFlag,
+  quoteFlagMeta,
   ORDER_STATUS_STYLES,
   ORDER_STATUS_DOTS,
 } from '@/lib/orders';
@@ -157,9 +166,9 @@ const StatusPill = ({ status }) => (
   />
 );
 
-/** Flag pill + edit icon; the icon opens a popup listing every flag. */
-const FlagCell = ({ value, saving, onChange }) => {
-  const meta = flagMeta(value);
+/** Flag pill + edit icon; the icon opens a popup listing every flag of `flags`. */
+const FlagCell = ({ value, saving, onChange, flags = ORDER_FLAGS, getMeta = flagMeta }) => {
+  const meta = getMeta(value);
   return (
     <div className="flex items-center gap-1">
       <Pill {...meta} />
@@ -180,7 +189,7 @@ const FlagCell = ({ value, saving, onChange }) => {
           <DropdownMenuLabel className="px-2 pb-1.5 pt-1 text-[10px] font-medium uppercase tracking-[0.25em] text-gold">
             Set flag
           </DropdownMenuLabel>
-          {ORDER_FLAGS.map((f) => (
+          {flags.map((f) => (
             <DropdownMenuItem
               key={f.value}
               onSelect={() => onChange(f.value)}
@@ -469,15 +478,28 @@ const QUOTE_COLUMNS = [
   { key: 'city', label: 'City', get: (q) => q.city || '', dir: 'asc' },
   { key: 'product', label: 'Product', get: (q) => q.product_name || q.category || '', dir: 'asc' },
   { key: 'quantity', label: 'Quantity', get: (q) => q.quantity || '', dir: 'desc' },
+  { key: 'flag', label: 'Flag', get: (q) => quoteFlagMeta(quoteFlag(q)).rank, dir: 'asc' },
   { key: 'message', label: 'Message', get: (q) => q.message || '', dir: 'asc' },
 ];
 
 const quoteText = (q) => [
   formatOrderDate(q.created), q.full_name, q.company, q.email, q.phone, q.city,
-  q.category, q.product_name, q.quantity, q.message,
+  q.category, q.product_name, q.quantity, quoteFlagMeta(quoteFlag(q)).label, q.message,
 ].filter(Boolean).join(' ').toLowerCase();
 
 const isRecentQuote = (q, now) => now - orderTime(q) < 7 * DAY_MS;
+
+/** Prefilled WhatsApp greeting that references the customer's request. */
+const quoteReplyText = (q) => {
+  const name = String(q.full_name || '').trim().split(/\s+/)[0];
+  const item = q.product_name || q.category;
+  const qty = q.quantity ? ` (${q.quantity})` : '';
+  return [
+    `Hi${name ? ` ${name}` : ''}, thank you for your quote request with Iconic Handicraft`,
+    item ? ` for ${item}${qty}.` : '.',
+    ' We would be happy to help with your requirement.',
+  ].join('');
+};
 
 /** Label/value pair in the expanded quote row; hidden when empty. */
 const Detail = ({ label, children }) => (children ? (
@@ -487,7 +509,7 @@ const Detail = ({ label, children }) => (children ? (
   </div>
 ) : null);
 
-const QuotesPanel = ({ list }) => {
+const QuotesPanel = ({ list, flagEditor }) => {
   const { items: quotes, loading, error, reload, loadedAt } = list;
   const view = useTableView(quotes, QUOTE_COLUMNS, quoteText, { key: 'created', dir: 'desc' });
   const [openId, setOpenId] = useState(null);
@@ -536,7 +558,7 @@ const QuotesPanel = ({ list }) => {
       </div>
 
       <div className="rounded-xl border border-border">
-        <Table className="min-w-[1040px]">
+        <Table className="min-w-[1180px]">
           <TableHeader>
             <TableRow className="border-border hover:bg-transparent">
               {QUOTE_COLUMNS.map((col) => (
@@ -558,10 +580,14 @@ const QuotesPanel = ({ list }) => {
             ) : view.rows.map((q) => {
               const open = openId === q.id;
               const toggle = () => setOpenId(open ? null : q.id);
+              const waUrl = open ? getCustomerWhatsAppUrl(q.phone, quoteReplyText(q)) : null;
               return (
                 <React.Fragment key={q.id}>
                   <TableRow
                     onClick={(e) => {
+                      // Ignore clicks bubbling from the portaled flag popup, the row's
+                      // own links/buttons, and text selections.
+                      if (!e.currentTarget.contains(e.target)) return;
                       if (e.target.closest('a, button') || window.getSelection()?.toString()) return;
                       toggle();
                     }}
@@ -607,6 +633,15 @@ const QuotesPanel = ({ list }) => {
                     </TableCell>
                     <TableCell className="px-3 py-3.5 whitespace-nowrap text-muted-foreground">{q.quantity || '—'}</TableCell>
                     <TableCell className="px-3 py-3.5">
+                      <FlagCell
+                        value={quoteFlag(q)}
+                        saving={flagEditor.savingIds.has(q.id)}
+                        onChange={(flag) => flagEditor.changeFlag(q, flag)}
+                        flags={QUOTE_FLAGS}
+                        getMeta={quoteFlagMeta}
+                      />
+                    </TableCell>
+                    <TableCell className="px-3 py-3.5">
                       <p className="max-w-[18rem] truncate text-muted-foreground">{q.message || '—'}</p>
                     </TableCell>
                     <TableCell className="px-2 py-3.5">
@@ -645,12 +680,14 @@ const QuotesPanel = ({ list }) => {
                                   <Mail className="h-3.5 w-3.5" /> Reply by email
                                 </a>
                               )}
-                              {q.phone && (
+                              {waUrl && (
                                 <a
-                                  href={`tel:${q.phone}`}
-                                  className="inline-flex items-center gap-1.5 rounded-full border border-border px-4 py-2 text-xs hover:border-gold transition-colors"
+                                  href={waUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 rounded-full bg-[#25D366] px-4 py-2 text-xs text-white hover:bg-[#1ebe5b] transition-colors"
                                 >
-                                  <Phone className="h-3.5 w-3.5" /> Call
+                                  <MessageCircle className="h-3.5 w-3.5" /> Reply on WhatsApp
                                 </a>
                               )}
                             </div>
@@ -671,13 +708,450 @@ const QuotesPanel = ({ list }) => {
   );
 };
 
+/* ------------------------------ Products tab ------------------------------ */
+
+/**
+ * Live store catalog (Hostinger store API, shared session cache with the
+ * storefront). Loads lazily the first time `enabled` is true; `reload`
+ * bypasses the cache to pick up store edits.
+ */
+function useStoreCatalog(enabled) {
+  const [state, setState] = useState({
+    products: [], categories: [], loading: false, loaded: false, error: '',
+  });
+  const seqRef = useRef(0);
+
+  const load = useCallback(async (fresh) => {
+    const seq = ++seqRef.current;
+    if (fresh) clearStoreProductsCache();
+    setState((s) => ({ ...s, loading: true, error: '' }));
+    try {
+      const { products, categories } = await getAllStoreProducts();
+      if (seq !== seqRef.current) return;
+      setState({ products: products || [], categories: categories || [], loading: false, loaded: true, error: '' });
+    } catch (err) {
+      if (seq !== seqRef.current) return;
+      const msg = err?.message || 'Could not load products.';
+      toast.error(msg);
+      setState((s) => ({ ...s, loading: false, loaded: true, error: msg }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (enabled && !state.loaded && !state.loading) load(false);
+  }, [enabled, state.loaded, state.loading, load]);
+
+  const reload = useCallback(() => load(true), [load]);
+  return { ...state, reload };
+}
+
+/** Price actually charged for a variant (sale price when set). */
+const variantPrice = (v) => (v?.sale_price_in_cents > 0 ? v.sale_price_in_cents : v?.price_in_cents || 0);
+const variantPriceLabel = (v) => (v?.sale_price_in_cents > 0 ? v.sale_price_formatted : v?.price_formatted) || '—';
+
+const productImages = (p) => {
+  const gallery = [...(p.images || [])].sort((a, b) => a.order - b.order).map((i) => i.url).filter(Boolean);
+  return gallery.length ? gallery : [p.image].filter(Boolean);
+};
+
+/** Flattens a store product into the values the table shows, sorts and searches. */
+const toProductRow = (p, categoryTitles) => {
+  const variants = p.variants || [];
+  const priced = variants.filter((v) => variantPrice(v) > 0).sort((a, b) => variantPrice(a) - variantPrice(b));
+  const cheapest = priced[0];
+  const dearest = priced[priced.length - 1];
+  const tracked = variants.filter((v) => v.manage_inventory);
+  const categories = (p.collections || []).map((c) => categoryTitles[c.collection_id]).filter(Boolean);
+  const skus = [...new Set(variants.map((v) => v.sku).filter(Boolean))];
+  return {
+    id: p.id,
+    product: p,
+    title: p.title || '(untitled)',
+    subtitle: p.subtitle || '',
+    image: productImages(p)[0] || null,
+    categories,
+    categoryText: categories.join(', '),
+    skus,
+    variantCount: variants.length,
+    minPrice: cheapest ? variantPrice(cheapest) : p.price_in_cents || 0,
+    priceLabel: !cheapest
+      ? p.price_formatted || '—'
+      : variantPrice(cheapest) === variantPrice(dearest)
+        ? variantPriceLabel(cheapest)
+        : `${variantPriceLabel(cheapest)} – ${variantPriceLabel(dearest)}`,
+    // null = stock not tracked for any variant
+    stock: tracked.length ? tracked.reduce((n, v) => n + (Number(v.inventory_quantity) || 0), 0) : null,
+    available: p.purchasable !== false,
+    updated_at: p.updated_at || '',
+  };
+};
+
+const PRODUCT_COLUMNS = [
+  { key: 'title', label: 'Product', get: (r) => r.title, dir: 'asc' },
+  { key: 'category', label: 'Category', get: (r) => r.categoryText, dir: 'asc' },
+  { key: 'sku', label: 'SKU', get: (r) => r.skus[0] || '', dir: 'asc' },
+  { key: 'price', label: 'Price', get: (r) => r.minPrice, dir: 'asc', right: true },
+  { key: 'variants', label: 'Variants', get: (r) => r.variantCount, dir: 'desc', right: true },
+  { key: 'stock', label: 'Stock', get: (r) => (r.stock == null ? -1 : r.stock), dir: 'desc', right: true },
+  { key: 'status', label: 'Status', get: (r) => (r.available ? 0 : 1), dir: 'asc' },
+  { key: 'updated', label: 'Updated', get: (r) => r.updated_at, dir: 'desc' },
+];
+
+const productText = (r) => [
+  r.title, r.subtitle, r.categoryText, ...r.skus, r.priceLabel,
+  r.available ? 'available' : 'unavailable', r.id,
+  ...(r.product.variants || []).map((v) => v.title),
+].filter(Boolean).join(' ').toLowerCase();
+
+const AVAILABLE_PILL = { label: 'Available', pill: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500' };
+const UNAVAILABLE_PILL = { label: 'Unavailable', pill: 'bg-rose-50 text-rose-700 ring-rose-200', dot: 'bg-rose-500' };
+
+const StockLabel = ({ stock }) => {
+  if (stock == null) return <span className="text-muted-foreground">Not tracked</span>;
+  if (stock <= 0) return <span className="font-medium text-rose-700">Out of stock</span>;
+  return <span className="tabular-nums text-foreground/90">{formatCount(stock)}</span>;
+};
+
+const ProductThumb = ({ src, alt, className }) => (
+  src ? (
+    <img src={src} alt={alt} loading="lazy" className={cn('rounded-lg object-cover bg-[hsl(var(--background))]', className)} />
+  ) : (
+    <span className={cn('inline-flex items-center justify-center rounded-lg bg-[hsl(var(--background))] text-muted-foreground', className)}>
+      <ImageOff className="h-4 w-4" />
+    </span>
+  )
+);
+
+const SheetSection = ({ title, children }) => (
+  <section className="border-t border-border pt-5">
+    <h4 className="mb-3 text-[10px] uppercase tracking-[0.25em] text-gold">{title}</h4>
+    {children}
+  </section>
+);
+
+/** Right-side panel with every detail of one store product. */
+const ProductSheet = ({ row: openRow, onClose }) => {
+  const [imageIdx, setImageIdx] = useState(0);
+  // Keep rendering the last product while the panel animates closed, so it
+  // doesn't flash empty when `openRow` becomes null.
+  const lastRowRef = useRef(openRow);
+  if (openRow) lastRowRef.current = openRow;
+  const row = openRow || lastRowRef.current;
+  const p = row?.product;
+  const images = p ? productImages(p) : [];
+  const seo = p?.seo_settings && typeof p.seo_settings === 'object' ? p.seo_settings : null;
+
+  return (
+    <Sheet open={Boolean(openRow)} onOpenChange={(open) => { if (!open) { onClose(); setImageIdx(0); } }}>
+      <SheetContent side="right" className="w-full overflow-y-auto bg-white sm:max-w-2xl">
+        {p && (
+          <div className="space-y-6">
+            <SheetHeader className="space-y-3 pr-6 text-left">
+              <div className="flex flex-wrap items-center gap-2">
+                <Pill {...(row.available ? AVAILABLE_PILL : UNAVAILABLE_PILL)} />
+                {p.ribbon_text && (
+                  <span className="rounded-full bg-[hsl(var(--gold)/0.15)] px-2.5 py-1 text-[10px] uppercase tracking-wider text-primary">
+                    {p.ribbon_text}
+                  </span>
+                )}
+              </div>
+              <SheetTitle className="font-display text-3xl font-normal leading-tight text-primary">{row.title}</SheetTitle>
+              <SheetDescription className="text-sm">
+                {row.subtitle || 'Store product details'}
+              </SheetDescription>
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="font-display text-2xl text-primary">{row.priceLabel}</span>
+                <a
+                  href={`/product/${encodeURIComponent(p.id)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs hover:border-gold transition-colors"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> View on site
+                </a>
+              </div>
+            </SheetHeader>
+
+            {images.length > 0 && (
+              <div className="space-y-3">
+                <ProductThumb
+                  src={images[Math.min(imageIdx, images.length - 1)]}
+                  alt={row.title}
+                  className="aspect-square w-full max-h-[22rem] object-contain"
+                />
+                {images.length > 1 && (
+                  <div className="flex flex-wrap gap-2">
+                    {images.map((src, i) => (
+                      <button
+                        // Index-based: a gallery may legitimately repeat the same URL.
+                        key={i}
+                        type="button"
+                        onClick={() => setImageIdx(i)}
+                        aria-label={`Show image ${i + 1}`}
+                        className={cn(
+                          'rounded-lg ring-offset-2 transition',
+                          i === imageIdx ? 'ring-2 ring-[hsl(var(--gold))]' : 'opacity-70 hover:opacity-100',
+                        )}
+                      >
+                        <ProductThumb src={src} alt="" className="h-14 w-14" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <SheetSection title="Overview">
+              <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
+                <div><dt className="text-xs text-muted-foreground">Category</dt><dd className="text-foreground/90">{row.categoryText || '—'}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Stock</dt><dd><StockLabel stock={row.stock} /></dd></div>
+                <div><dt className="text-xs text-muted-foreground">Variants</dt><dd className="text-foreground/90">{row.variantCount}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Type</dt><dd className="text-foreground/90">{p.type?.value || '—'}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Last updated</dt><dd className="text-foreground/90">{formatOrderDate(p.updated_at) || '—'}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">URL handle</dt><dd className="break-all text-foreground/90">{p.url_handle || '—'}</dd></div>
+                <div className="col-span-2"><dt className="text-xs text-muted-foreground">Product ID</dt><dd className="break-all font-mono text-xs text-foreground/90">{p.id}</dd></div>
+              </dl>
+            </SheetSection>
+
+            {(p.variants || []).length > 0 && (
+              <SheetSection title={`Variants (${p.variants.length})`}>
+                <div className="overflow-x-auto rounded-xl border border-border">
+                  <table className="w-full min-w-[520px] text-sm">
+                    <thead>
+                      <tr className="border-b border-border text-left text-[11px] uppercase tracking-wider text-muted-foreground">
+                        <th className="px-3 py-2 font-medium">Variant</th>
+                        <th className="px-3 py-2 font-medium">SKU</th>
+                        <th className="px-3 py-2 text-right font-medium">Price</th>
+                        <th className="px-3 py-2 font-medium">Size</th>
+                        <th className="px-3 py-2 font-medium">Weight</th>
+                        <th className="px-3 py-2 text-right font-medium">Stock</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {p.variants.map((v) => (
+                        <tr key={v.id} className="border-b border-border last:border-0">
+                          <td className="px-3 py-2.5 text-foreground/90">{v.title || 'Default'}</td>
+                          <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground">{v.sku || '—'}</td>
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                            {v.sale_price_in_cents > 0 ? (
+                              <>
+                                <span className="text-primary">{v.sale_price_formatted}</span>{' '}
+                                <span className="text-xs text-muted-foreground line-through">{v.price_formatted}</span>
+                              </>
+                            ) : (
+                              <span className="text-primary">{v.price_formatted || '—'}</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap text-muted-foreground">
+                            {formatDimensions(getVariantDimensions(p, v)) || '—'}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap text-muted-foreground">{formatWeight(v.weight) || '—'}</td>
+                          <td className="px-3 py-2.5 text-right">
+                            <StockLabel stock={v.manage_inventory ? Number(v.inventory_quantity) || 0 : null} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </SheetSection>
+            )}
+
+            {(p.options || []).length > 0 && (
+              <SheetSection title="Options">
+                <dl className="space-y-2 text-sm">
+                  {p.options.map((opt) => (
+                    <div key={opt.id || opt.title} className="flex flex-wrap items-baseline gap-2">
+                      <dt className="text-muted-foreground">{opt.title}:</dt>
+                      <dd className="text-foreground/90">
+                        {[...new Set((opt.values || []).map((v) => v.value).filter(Boolean))].join(', ') || '—'}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </SheetSection>
+            )}
+
+            {p.description && (
+              <SheetSection title="Description">
+                {/* Store-authored HTML, rendered exactly as on the public product page. */}
+                <div
+                  className="prose prose-sm max-w-none font-light text-muted-foreground"
+                  dangerouslySetInnerHTML={{ __html: p.description }}
+                />
+              </SheetSection>
+            )}
+
+            {(p.additional_info || []).map((info) => (
+              <SheetSection key={info.id || info.title} title={info.title || 'More information'}>
+                <div
+                  className="prose prose-sm max-w-none font-light text-muted-foreground"
+                  dangerouslySetInnerHTML={{ __html: info.description }}
+                />
+              </SheetSection>
+            ))}
+
+            {seo && (typeof seo.title === 'string' || typeof seo.description === 'string') && (
+              <SheetSection title="SEO">
+                <dl className="space-y-2 text-sm">
+                  {typeof seo.title === 'string' && seo.title && (
+                    <div><dt className="text-xs text-muted-foreground">Title</dt><dd className="text-foreground/90">{seo.title}</dd></div>
+                  )}
+                  {typeof seo.description === 'string' && seo.description && (
+                    <div><dt className="text-xs text-muted-foreground">Description</dt><dd className="text-foreground/90">{seo.description}</dd></div>
+                  )}
+                </dl>
+              </SheetSection>
+            )}
+          </div>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+};
+
+const ProductsPanel = ({ catalog }) => {
+  const { products, categories, loading, loaded, error, reload } = catalog;
+  const categoryTitles = useMemo(
+    () => Object.fromEntries((categories || []).map((c) => [c.id, c.title])),
+    [categories],
+  );
+  const rows = useMemo(() => products.map((p) => toProductRow(p, categoryTitles)), [products, categoryTitles]);
+  const view = useTableView(rows, PRODUCT_COLUMNS, productText, { key: 'title', dir: 'asc' });
+  const [openId, setOpenId] = useState(null);
+  const openRow = rows.find((r) => r.id === openId) || null;
+
+  if (!loaded || (loading && rows.length === 0)) {
+    return (
+      <div className="flex justify-center py-12">
+        <Loader2 className="h-7 w-7 animate-spin text-primary" />
+      </div>
+    );
+  }
+  if (error && rows.length === 0) {
+    return (
+      <div className="text-center py-12">
+        <p className="text-destructive text-sm mb-4">{error}</p>
+        <button type="button" onClick={reload} className={pagerBtn}>Try again</button>
+      </div>
+    );
+  }
+  if (rows.length === 0) {
+    return (
+      <div className="text-center py-12">
+        <ShoppingBag className="h-10 w-10 text-muted-foreground mx-auto mb-4" strokeWidth={1.25} />
+        <p className="font-display text-xl text-primary">No products in the store yet</p>
+      </div>
+    );
+  }
+
+  const available = rows.filter((r) => r.available).length;
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+        <SearchBox
+          value={view.query}
+          onChange={view.setQuery}
+          placeholder="Search product, category, SKU, variant…"
+          label="Search products"
+        />
+        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+          <span>
+            {view.visible.length === rows.length
+              ? `${formatCount(rows.length)} products`
+              : `${formatCount(view.visible.length)} of ${formatCount(rows.length)} products`}
+            <span className="text-emerald-700"> · {formatCount(available)} available</span>
+          </span>
+          <button
+            type="button"
+            onClick={reload}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-full border border-border px-3 py-1.5 hover:border-gold transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Refresh
+          </button>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-border">
+        <Table className="min-w-[1080px]">
+          <TableHeader>
+            <TableRow className="border-border hover:bg-transparent">
+              {PRODUCT_COLUMNS.map((col) => (
+                <SortHeader key={col.key} col={col} sort={view.sort} onSort={view.onSort} />
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {view.rows.length === 0 ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={PRODUCT_COLUMNS.length} className="py-12 text-center text-sm text-muted-foreground">
+                  No products match “{view.query.trim()}”.{' '}
+                  <button type="button" onClick={() => view.setQuery('')} className="underline hover:text-primary">
+                    Clear search
+                  </button>
+                </TableCell>
+              </TableRow>
+            ) : view.rows.map((r) => (
+              <TableRow
+                key={r.id}
+                onClick={(e) => {
+                  if (e.target.closest('a, button') || window.getSelection()?.toString()) return;
+                  setOpenId(r.id);
+                }}
+                className="cursor-pointer border-border hover:bg-[hsl(var(--background))]"
+              >
+                <TableCell className="px-3 py-3">
+                  <div className="flex items-center gap-3">
+                    <ProductThumb src={r.image} alt="" className="h-11 w-11 shrink-0" />
+                    <div className="min-w-0 max-w-[18rem]">
+                      <button
+                        type="button"
+                        onClick={() => setOpenId(r.id)}
+                        className="block max-w-full truncate text-left font-medium text-primary hover:text-gold transition-colors"
+                      >
+                        {r.title}
+                      </button>
+                      {r.subtitle && <p className="truncate text-xs text-muted-foreground">{r.subtitle}</p>}
+                    </div>
+                  </div>
+                </TableCell>
+                <TableCell className="px-3 py-3">
+                  <p className="max-w-[12rem] truncate text-muted-foreground" title={r.categoryText}>{r.categoryText || '—'}</p>
+                </TableCell>
+                <TableCell className="px-3 py-3 whitespace-nowrap font-mono text-xs text-muted-foreground">
+                  {r.skus[0] || '—'}
+                  {r.skus.length > 1 && <span className="ml-1 font-sans">+{r.skus.length - 1}</span>}
+                </TableCell>
+                <TableCell className="px-3 py-3 text-right whitespace-nowrap text-primary">{r.priceLabel}</TableCell>
+                <TableCell className="px-3 py-3 text-right tabular-nums text-muted-foreground">{r.variantCount}</TableCell>
+                <TableCell className="px-3 py-3 text-right"><StockLabel stock={r.stock} /></TableCell>
+                <TableCell className="px-3 py-3"><Pill {...(r.available ? AVAILABLE_PILL : UNAVAILABLE_PILL)} /></TableCell>
+                <TableCell className="px-3 py-3 whitespace-nowrap text-muted-foreground">{formatOrderDate(r.updated_at) || '—'}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Pager page={view.page} pageCount={view.pageCount} onPage={view.setPage} />
+
+      <ProductSheet row={openRow} onClose={() => setOpenId(null)} />
+    </>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+
 const ADMIN_TABS = [
   { key: 'orders', label: 'Orders', icon: Package },
   { key: 'quotes', label: 'Quote requests', icon: FileText },
+  { key: 'products', label: 'Products', icon: ShoppingBag },
 ];
 
 const AdminTabs = ({ value, onChange, counts }) => (
-  <div role="tablist" aria-label="Admin sections" className="mb-8 inline-flex rounded-full border border-border bg-white p-1">
+  <div role="tablist" aria-label="Admin sections" className="mb-8 inline-flex max-w-full overflow-x-auto rounded-full border border-border bg-white p-1">
     {ADMIN_TABS.map(({ key, label, icon: Icon }) => {
       const active = value === key;
       return (
@@ -688,7 +1162,7 @@ const AdminTabs = ({ value, onChange, counts }) => (
           aria-selected={active}
           onClick={() => onChange(key)}
           className={cn(
-            'inline-flex items-center gap-2 rounded-full px-5 py-2 text-sm transition-colors',
+            'inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-5 py-2 text-sm transition-colors',
             active ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-primary',
           )}
         >
@@ -756,38 +1230,25 @@ function useAdminList(path, errorLabel) {
   return { items, setItems, loading, error, reload, loadedAt, session, onUnauthorized };
 }
 
-const AdminOrdersPage = () => {
-  const { logout } = useAdminAuth();
-  const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const tab = searchParams.get('tab') === 'quotes' ? 'quotes' : 'orders';
-  const {
-    items: orders, setItems: setOrders, loading, error: loadError, reload: load,
-    loadedAt: ordersLoadedAt, session, onUnauthorized,
-  } = useAdminList('/admin/orders', 'orders');
-  const quotesList = useAdminList('/admin/quotes', 'quote requests');
+/**
+ * Optimistic flag editing for a useAdminList list: the row updates at once and
+ * its edit button stays disabled until the PATCH settles, so requests for one
+ * record can never reach the server out of order; failures roll back.
+ * Lives in the page (not the tab panel) so an in-flight save survives tab switches.
+ */
+function useFlagEditor(list, basePath, currentFlag) {
+  const { setItems, session, onUnauthorized } = list;
   const [savingIds, setSavingIds] = useState(() => new Set());
-  const [query, setQuery] = useState('');
-  const [sort, setSort] = useState({ key: 'created', dir: 'desc' });
-  const [period, setPeriod] = useState('all');
-  // Reference "now" for period windows: the later of the last reload and the
-  // last period click, so a tab left open overnight / across a month never goes stale.
-  const [periodClickedAt, setPeriodClickedAt] = useState(0);
-  const periodNow = Math.max(ordersLoadedAt, periodClickedAt);
-  const [filter, setFilter] = useState(null); // ATTENTION | flag value | null
-  const [page, setPage] = useState(1);
 
-  // Optimistic update; the row's edit button is disabled until the save
-  // settles, so requests for one order can never reach the server out of order.
-  const handleFlagChange = useCallback(async (order, flag) => {
-    const previous = orderFlag(order);
+  const changeFlag = useCallback(async (record, flag) => {
+    const previous = currentFlag(record);
     if (flag === previous) return;
     const setRow = (patch) =>
-      setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, ...patch } : o)));
+      setItems((prev) => prev.map((r) => (r.id === record.id ? { ...r, ...patch } : r)));
     const markSaving = (saving) =>
       setSavingIds((prev) => {
         const next = new Set(prev);
-        if (saving) next.add(order.id); else next.delete(order.id);
+        if (saving) next.add(record.id); else next.delete(record.id);
         return next;
       });
 
@@ -796,7 +1257,7 @@ const AdminOrdersPage = () => {
     try {
       await adminApiJson(
         session,
-        `/admin/orders/${order.id}`,
+        `${basePath}/${record.id}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -811,7 +1272,35 @@ const AdminOrdersPage = () => {
     } finally {
       markSaving(false);
     }
-  }, [session, onUnauthorized]);
+  }, [setItems, session, onUnauthorized, basePath, currentFlag]);
+
+  return { savingIds, changeFlag };
+}
+
+const AdminOrdersPage = () => {
+  const { logout } = useAdminAuth();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabParam = searchParams.get('tab');
+  const tab = ADMIN_TABS.some((t) => t.key === tabParam) ? tabParam : 'orders';
+  const ordersList = useAdminList('/admin/orders', 'orders');
+  const {
+    items: orders, loading, error: loadError, reload: load, loadedAt: ordersLoadedAt,
+  } = ordersList;
+  const { savingIds, changeFlag: handleFlagChange } = useFlagEditor(ordersList, '/admin/orders', orderFlag);
+  const quotesList = useAdminList('/admin/quotes', 'quote requests');
+  const quoteFlagEditor = useFlagEditor(quotesList, '/admin/quotes', quoteFlag);
+  // Store catalog loads only once the Products tab is first opened.
+  const catalog = useStoreCatalog(tab === 'products');
+  const [query, setQuery] = useState('');
+  const [sort, setSort] = useState({ key: 'created', dir: 'desc' });
+  const [period, setPeriod] = useState('all');
+  // Reference "now" for period windows: the later of the last reload and the
+  // last period click, so a tab left open overnight / across a month never goes stale.
+  const [periodClickedAt, setPeriodClickedAt] = useState(0);
+  const periodNow = Math.max(ordersLoadedAt, periodClickedAt);
+  const [filter, setFilter] = useState(null); // ATTENTION | flag value | null
+  const [page, setPage] = useState(1);
 
   // Pipeline: index once per data change -> split by period -> dashboard
   // figures (period only, so typing in search never moves the cards) ->
@@ -1044,9 +1533,8 @@ const AdminOrdersPage = () => {
     );
   }
 
-  const isQuotes = tab === 'quotes';
-  const title = isQuotes ? 'Quote Requests' : 'All Orders';
-  const setTab = (key) => setSearchParams(key === 'quotes' ? { tab: 'quotes' } : {}, { replace: true });
+  const title = { orders: 'All Orders', quotes: 'Quote Requests', products: 'Products' }[tab];
+  const setTab = (key) => setSearchParams(key === 'orders' ? {} : { tab: key }, { replace: true });
 
   return (
     <AdminGate>
@@ -1084,10 +1572,11 @@ const AdminOrdersPage = () => {
             counts={{
               orders: loading ? null : orders.length,
               quotes: quotesList.loading ? null : quotesList.items.length,
+              products: catalog.loaded && !catalog.error ? catalog.products.length : null,
             }}
           />
 
-          {!isQuotes && !loading && !loadError && orders.length > 0 && (
+          {tab === 'orders' && !loading && !loadError && orders.length > 0 && (
             <Dashboard
               stats={stats}
               prevStats={prevStats}
@@ -1099,7 +1588,9 @@ const AdminOrdersPage = () => {
           )}
 
           <div className="bg-white border border-border rounded-2xl p-6 md:p-8">
-            {isQuotes ? <QuotesPanel list={quotesList} /> : content}
+            {tab === 'quotes' && <QuotesPanel list={quotesList} flagEditor={quoteFlagEditor} />}
+            {tab === 'products' && <ProductsPanel catalog={catalog} />}
+            {tab === 'orders' && content}
           </div>
         </div>
       </section>

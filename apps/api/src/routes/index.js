@@ -9,6 +9,7 @@ import {
   getOrder,
   patchOrder,
   listQuotes,
+  patchQuote,
   listReviews,
   patchReview,
   deleteReview,
@@ -66,6 +67,7 @@ export default () => {
   router.get('/admin/orders/:id', requireAdminCredentials, getOrder);
   router.patch('/admin/orders/:id', requireAdminCredentials, patchOrder);
   router.get('/admin/quotes', requireAdminCredentials, listQuotes);
+  router.patch('/admin/quotes/:id', requireAdminCredentials, patchQuote);
   router.get('/admin/reviews', requireAdminCredentials, listReviews);
   router.patch('/admin/reviews/:id', requireAdminCredentials, patchReview);
   router.delete('/admin/reviews/:id', requireAdminCredentials, deleteReview);
